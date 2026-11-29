@@ -1,6 +1,6 @@
 # Coding agent profiles
 
-All four adapters use a noninteractive CLI. The dispatcher sends selected source files, tests and the issue text as context. The agent returns anchored text edits or a dependency checkpoint. The trusted runner accepts changes only to configured existing source files. This first version targets small, independently testable fixes. It does not automatically grant write access to tests, invoke administrator tools, create new arbitrary files, or merge changes.
+All four adapters use a noninteractive CLI. The dispatcher sends selected source files, tests and the issue text as context. The agent returns anchored text edits or a dependency checkpoint. The trusted runner accepts changes only to configured existing source files. The dispatcher targets small, independently testable fixes. It does not automatically grant write access to tests, invoke administrator tools, create new arbitrary files, or change project merge policy.
 
 Each agent entry accepts `model`, an argv array called `command`, a private profile directory representing its home, optional environment overrides and a table of read-only executable/dependency mounts under `/opt`. Absolute host paths in mount values are operator choices. At execution, bubblewrap supplies a fresh PID namespace, private /tmp and /proc, system binaries, a read-only source tree and a disposable copy of the selected agent profile. Network is available for provider authentication and inference. Tests get a separate writable source copy and no network, authentication profile or tracker token. CLI profiles and runtime mounts are trusted inputs; keep profiles dedicated, permission-restricted and free of unrelated service credentials, hooks and plugins.
 
@@ -26,7 +26,7 @@ Use an explicit model that your account offers. Reauthenticate a profile when it
 
 For OpenClaw, place the profile configuration under `.openclaw-halfwild/openclaw.json` within its dedicated home. Give the embedded agent a writable bootstrap workspace under `/home/agent` (the sandbox home), e.g. `agents.defaults.workspace = "/home/agent/fixture-session"` and `agents.defaults.skipBootstrap = true`. Source context is supplied explicitly in the request. The live native-Claude route used `tools.allow = []`, `gateway.mode = "local"`, the standalone Claude binary on PATH and the verified subscription login.
 
-The built-in trackers target github.com and gitlab.com. Connection checks are read-only. A separate Bitwarden- or environment-backed operator credential can authorize tracker writes; it is never passed to a model process. This version requires repositories without symlinks or submodules for materialization, limits source context to 160 KB, and supports uniquely anchored edits to existing UTF-8 files. It does not include an AI consultant or repair campaign engine.
+The built-in trackers target github.com and gitlab.com. Connection checks are read-only. A separate Bitwarden- or environment-backed operator credential can authorize tracker writes; it is never passed to a model process. This version requires repositories without symlinks or submodules for materialization, limits source context to 160 KB, and supports uniquely anchored edits to existing UTF-8 files. Consultant routes use the same adapter and sandbox contract and return advice to the operator-controlled scheduler.
 
 ### Standalone Codex on a new Linux user account
 
@@ -40,3 +40,9 @@ CODEX_HOME="$HOME/.config/halfwild/profiles/codex/.codex" /absolute/path/to/runt
 ```
 
 For a noninteractive host whose operator already has an authorized Codex file-backed subscription session, provision that session's `auth.json` through a secure file mount and run `install -m600 /path/to/provisioned/auth.json "$HOME/.config/halfwild/profiles/codex/.codex/auth.json"`. Remove the temporary mount after provisioning. Keep this dedicated profile and tracker credentials outside the repository. The foreground controller reads the tracker token from the environment variable named in the project configuration.
+
+## Named authentication profiles
+
+An authentication profile names a private home and a method (`subscription` by default, or `api`). Provision each home with just the indicated login method. The sandbox clears the host environment. A subscription route rejects API-key and bearer-token environment settings. Keep account credentials in the private backend profile, outside version control.
+
+For a dedicated Claude CLI login that rotates OAuth credentials, set `persist_claude_login = true` on its auth profile. The trusted CLI can then update the dedicated home's `.claude/` directory. HalfWild serializes access to that directory, which can also retain CLI session metadata. Use a private, dispatcher-specific home, and point Claude-backed adapters for that login at the same directory. Leave this setting off for a disposable snapshot of an independently usable login.

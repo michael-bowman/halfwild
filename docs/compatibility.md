@@ -1,4 +1,27 @@
-# Live compatibility
+# Compatibility
+
+## v0.2.0 fixture results
+
+The release was exercised on private GitHub and GitLab fixture repositories. An independent clone of each verified fix passed the unchanged stage test, which failed on its parent. The audit checked the source-only diff, linked review and issue comment.
+
+| Worker | Exact model requested | CLI version | GitHub | GitLab |
+|---|---|---|---|---|
+| Codex CLI | gpt-5.6-luna | 0.172.0 | Passed | Passed |
+| Claude Code | claude-haiku-5-5 | 2.1.332 | Passed | Passed after subscription renewal |
+| OpenCode standalone | openai/gpt-5.6-luna | 2.4.1 | Passed | Passed |
+| OpenClaw embedded, OpenAI OAuth | openai/gpt-5.6-luna | 2026.11.3 | Passed | Passed |
+
+In a dedicated overlap fixture, one dispatcher ran Claude Code on GitHub and OpenCode on GitLab concurrently. Process sampling observed both native CLIs and advancing CPU time for 8.45 seconds of overlap. Each produced a separately verified fix.
+
+Each tracker completed an unattended three-issue auto-merge chain. Every later worker's base included the preceding fix. Each stage had one review, one linked issue comment and one closure event. A concurrently configured review-only project kept its verified review open. The fixture repositories allowed the tested merges. Exact-head check failures, approval waits, conflicts, and lost merge and closure responses were exercised separately with controlled tracker responses.
+
+A nonexistent model was rejected live and a configured Codex subscription fallback delivered the fix. In another fixture, a running dispatcher resumed a held issue after its configuration changed. A Codex worker requested advice, its Claude consultant encountered a subscription rejection, and OpenCode provided advice at the same level. The original worker route applied it and published a passing fix. Both successful turns in that consultation used OpenAI.
+
+After renewing the dedicated Claude subscription, the unchanged v0.2.0 release also passed a cross-provider consultation. The Codex worker asked for a byte-clamping expression and a public docstring. Claude supplied both, and the resumed Codex worker used the exact expression and wording in a verified GitHub pull request. An earlier control received unusable advice and failed its unchanged acceptance test before publication.
+
+The deterministic suite includes two 44-issue scheduling exercises, bounded consultant escalation, persisted waits, tracker-write recovery and route cooldowns. An actual v0.1.0 in-flight demo worker survived a controller upgrade and produced one review. An unprivileged Linux namespace with an empty home installed the release and passed the offline restart demo. The private release record contains fixture identifiers, timestamps and checkout evidence.
+
+## v0.1.0 historical baseline
 
 These results cover seeded fixes in disposable repositories. Each case used the real tracker and coding CLI. Independent verification checked the source-only change, ran the unchanged test and counted the review and linked issue comment.
 
@@ -14,7 +37,7 @@ These results cover seeded fixes in disposable repositories. Each case used the 
 | GitHub | OpenClaw embedded, native Claude route | claude-cli/claude-haiku-5-5 | 2026.11.3 | Verified |
 
 
-## Recovery checks
+### Baseline recovery checks
 
 - All eight combinations passed the original live fixture run and the pre-release reliability rerun. Each successful fixture produced one linked change and one completion comment.
 - The original runs exercised controller termination after acceptance. The OpenClaw CLI delivers its acceptance receipt alongside its final response. Separate pre-release runs on both trackers killed the controller while its native backend was active, before either acknowledgment or final response. The same worker finished successfully.

@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import agents, gitops
+from . import agents, gitops, routes
 from .sandbox import verify
 from .state import State, dependencies
 from .tracker import Failure, Tracker
@@ -45,6 +45,7 @@ def worker(root, rid):
 
     def before_launch():
         nonlocal launched
+        atomic(path / "agent-launch.json", {"at": time.time()})
         launched = True
 
     try:
@@ -79,6 +80,26 @@ def worker(root, rid):
                     + ". The earlier wait is satisfied. Implement the fix now and return edits."
                 )
 
+            if spec.get("role") == "consultant":
+                req = (
+                    "Advise the original coding worker on its latest technical question. Return only "
+                    'JSON {"advice":"specific actionable technical advice"}. You have no publication permissions.\n'
+                    + json.dumps(
+                        {
+                            "issue": spec["title"],
+                            "history": spec["history"],
+                            "files": context,
+                        }
+                    )
+                )
+            elif spec.get("ladder"):
+                req += (
+                    '\nIf blocked on a technical question, return {"consult":{"question":"focused question",'
+                    '"tried":"specific attempt","observed":"observed result"}}. '
+                    "Previous consultations for this issue: "
+                    + json.dumps(spec.get("history", []))
+                )
+
             def ack():
                 atomic(
                     path / "agent-accepted.json",
@@ -96,6 +117,21 @@ def worker(root, rid):
                 before_launch,
             )
         atomic(path / "reply.json", reply)
+    except agents.InvalidReply:
+        status = "advice_missing" if spec.get("role") == "consultant" else "failed"
+        s.finish(rid, status, {"reason": "completed response contained invalid JSON"})
+        return
+    except routes.Rejected as exc:
+        s.finish(
+            rid,
+            "rejected",
+            {
+                "reason": str(exc),
+                "account_limit": exc.account_limit,
+                "until": time.time() + exc.delay if exc.delay is not None else None,
+            },
+        )
+        return
     except Exception as exc:
         reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         s.finish(
@@ -118,7 +154,56 @@ def finish_reply(s, rid, path, data, reply):
     p = data["project"]
     spec = data["spec"]
     if not isinstance(reply, dict):
-        s.finish(rid, "failed", {"reason": "agent response must be an object"})
+        s.finish(
+            rid,
+            "advice_missing" if spec.get("role") == "consultant" else "failed",
+            {"reason": "agent response must be an object"},
+        )
+        return
+    history = spec.get("history", [])
+    if spec.get("role") == "consultant":
+        advice = reply.get("advice")
+        if not isinstance(advice, str) or not 0 < len(advice.strip()) <= 12000:
+            s.finish(
+                rid,
+                "advice_missing",
+                {"reason": "consultant returned no usable advice"},
+            )
+            return
+        s.finish(rid, "advised", {"level": len(history), "advice": advice})
+        return
+    if "consult" in reply:
+        question = reply["consult"]
+        ladder = spec.get("ladder", [])
+        if len(history) >= len(ladder):
+            s.finish(
+                rid,
+                "failed",
+                {
+                    "reason": "consultation ladder exhausted or disabled; inspect retained evidence"
+                },
+            )
+            return
+        if not isinstance(question, dict) or any(
+            not isinstance(question.get(k), str)
+            or not 0 < len(question[k].strip()) <= 4000
+            for k in ("question", "tried", "observed")
+        ):
+            s.finish(
+                rid,
+                "failed",
+                {"reason": "consultation requires question, attempt and observation"},
+            )
+            return
+        s.finish(
+            rid,
+            "consult",
+            {
+                "question": {k: question[k] for k in ("question", "tried", "observed")},
+                "level": len(history) + 1,
+                "ladder": ladder,
+            },
+        )
         return
     if "depends_on" in reply:
         deps = reply["depends_on"]
@@ -170,6 +255,11 @@ def finish_reply(s, rid, path, data, reply):
 
 class Engine:
     def __init__(self, conf, root):
+        self.state = State(root)
+        self.root = self.state.root
+        self.configure(conf)
+
+    def configure(self, conf):
         projects = [
             (p.get("tracker"), p.get("repo", "").casefold())
             for p in conf.get("projects", {}).values()
@@ -178,9 +268,55 @@ class Engine:
             raise ValueError("configure each tracker repository once")
         if not 1 <= conf.get("slots", 2) <= 64:
             raise ValueError("slots must be between 1 and 64")
+        if not 1 <= conf.get("consultant_slots", 1) <= 64:
+            raise ValueError("consultant_slots must be between 1 and 64")
+        for p in conf.get("projects", {}).values():
+            if type(p.get("auto_merge", False)) is not bool:
+                raise ValueError("auto_merge must be an operator-configured boolean")
+            if (
+                type(p.get("min_approvals", 0)) is not int
+                or p.get("min_approvals", 0) < 0
+            ):
+                raise ValueError("min_approvals must be a nonnegative integer")
+            if (
+                type(p.get("consultant_attempts_per_route", 2)) is not int
+                or p.get("consultant_attempts_per_route", 2) < 1
+            ):
+                raise ValueError(
+                    "consultant_attempts_per_route must be a positive integer"
+                )
+            for option in ("enabled_profiles", "consultants", "required_checks"):
+                value = p.get(option, [])
+                if not isinstance(value, list) or not all(
+                    isinstance(x, str) and x for x in value
+                ):
+                    raise ValueError(option + " must be a list of names")
+        db = self.state.db
+        db.execute("begin immediate")
+        try:
+            for name, p in conf.get("projects", {}).items():
+                if not (p.get("tracker") and p.get("repo")):
+                    continue
+                repo = p["repo"].casefold()
+                found = db.execute(
+                    "select name,tracker,repo from project_identity where name=? or (tracker=? and repo=?)",
+                    (name, p["tracker"], repo),
+                ).fetchall()
+                if found and any(
+                    tuple(row) != (name, p["tracker"], repo) for row in found
+                ):
+                    raise ValueError(
+                        "project identity changed; use a separate name and state for another repository"
+                    )
+                db.execute(
+                    "insert or ignore into project_identity values(?,?,?)",
+                    (name, p["tracker"], repo),
+                )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
         self.conf = conf
-        self.state = State(root)
-        self.root = self.state.root
 
     def defer(self, name, delay):
         self.state.db.execute(
@@ -201,20 +337,21 @@ class Engine:
             try:
                 tracker = Tracker(p)
                 seen = set()
+                closure = {}
                 for issue in tracker.issues():
                     n = issue["number"]
                     seen.add(n)
+                    current = self.state.db.execute(
+                        "select phase from jobs where project=? and issue=?", (name, n)
+                    ).fetchone()
+                    if current and current["phase"] not in ("waiting", "queued"):
+                        continue
                     labels = issue["labels"]
-                    selected = [x[6:] for x in labels if x.startswith("agent:")]
-                    agent = (
-                        selected[0] if len(selected) == 1 else p.get("agent", "codex")
-                    )
-                    cfg = self.conf["agents"].get(agent, {})
                     reason = ""
                     spec = dict(
                         issue,
-                        agent=agent,
-                        model=cfg.get("model", ""),
+                        agent="",
+                        model="",
                         priority=min(
                             (
                                 int(x[9:])
@@ -227,11 +364,70 @@ class Engine:
                     row = self.state.db.execute(
                         "select waits from jobs where project=? and issue=?", (name, n)
                     ).fetchone()
+                    history = self.state.db.execute(
+                        "select * from consultations where project=? and issue=? order by level",
+                        (name, n),
+                    ).fetchall()
+                    spec["history"] = [
+                        {"question": json.loads(h["question"]), "advice": h["advice"]}
+                        for h in history
+                    ]
+                    ladder = p.get("consultants", [])
+                    choices = [
+                        label[11:]
+                        for label in labels
+                        if label.startswith("consultant:")
+                    ]
+                    if history:
+                        ladder = json.loads(history[-1]["ladder"])
+                    elif choices:
+                        if len(choices) != 1 or choices[0] not in ladder:
+                            reason = "unconfigured or ambiguous consultant selection"
+                        else:
+                            ladder = ladder[ladder.index(choices[0]) :]
+                    spec["ladder"] = ladder
+                    spec["consultant_attempts"] = p.get(
+                        "consultant_attempts_per_route", 2
+                    )
+                    pending = bool(history and history[-1]["advice"] is None)
+                    spec["role"] = "consultant" if pending else "worker"
+                    pin = self.state.db.execute(
+                        "select route from job_routes where project=? and issue=?",
+                        (name, n),
+                    ).fetchone()
+                    try:
+                        route = routes.select(
+                            self.conf,
+                            p,
+                            labels,
+                            self.state.db,
+                            exhausted={
+                                x[0]
+                                for x in self.state.db.execute(
+                                    "select route_key from consultation_misses where project=? and issue=? and level=? and attempts>=?",
+                                    (
+                                        name,
+                                        n,
+                                        len(history),
+                                        spec["consultant_attempts"],
+                                    ),
+                                )
+                            }
+                            if pending
+                            else set(),
+                            consultant=ladder[history[-1]["level"] - 1]
+                            if pending
+                            else None,
+                            pinned=json.loads(pin[0]) if pin and not pending else None,
+                        )
+                        spec.update(
+                            agent=route["agent"], model=route["model"], routing=route
+                        )
+                    except (routes.Unavailable, KeyError, IndexError) as exc:
+                        reason = str(exc)
                     if "halfwild:blocked" in labels:
                         reason = "tracker hold"
-                    elif len(selected) > 1 or not cfg:
-                        reason = "unconfigured or ambiguous agent"
-                    else:
+                    if not reason:
                         try:
                             deps = dependencies(issue["body"])
                         except ValueError:
@@ -242,12 +438,25 @@ class Engine:
                             set(deps + (json.loads(row[0]) if row else []))
                         ):
                             try:
-                                closed = tracker.closed(dep)
+                                if dep not in closure:
+                                    closure[dep] = tracker.closed(dep)
+                                closed = closure[dep]
                             except Failure as exc:
                                 if exc.status != 404:
                                     raise
                                 reason = f"dependency #{dep} is missing or inaccessible"
                                 break
+                            if closed and p.get("auto_merge") is True:
+                                predecessor = self.state.db.execute(
+                                    "select phase from jobs where project=? and issue=?",
+                                    (name, dep),
+                                ).fetchone()
+                                if predecessor and predecessor[0] in (
+                                    "publishing",
+                                    "merging",
+                                ):
+                                    reason = f"dependency #{dep} awaiting target verification"
+                                    break
                             if not closed:
                                 reason = f"dependency #{dep} is open"
                                 break
@@ -327,7 +536,11 @@ class Engine:
                 dict(
                     spec=spec,
                     project={k: p[k] for k in ("context", "editable", "test")},
-                    agent_config=self.conf["agents"][spec["agent"]],
+                    agent_config=routes.definition(
+                        self.conf,
+                        spec.get("routing", {}).get("route", spec["agent"]),
+                        legacy=spec.get("routing", {}).get("legacy", False),
+                    )[1],
                     demo=demo,
                     base_sha=None if demo else base_sha,
                     checkpoint=row["checkpoint"],
@@ -358,7 +571,9 @@ class Engine:
             try:
                 found = create()
             except Failure as exc:
-                if exc.status == 429:
+                if exc.status == 429 or (
+                    kind == "merge" and exc.status in (405, 409, 422)
+                ):
                     db.execute(
                         "update effects set state='retry' where run=? and kind=?",
                         (rid, kind),
@@ -424,6 +639,52 @@ class Engine:
             "update jobs set phase='review',reason=? where run=?", (url, rid)
         )
         self.state.event(rid, "review published")
+        if p.get("auto_merge") is True:
+            self.state.db.execute("update jobs set phase='merging' where run=?", (rid,))
+
+    def merge(self, job):
+        project = self.conf["projects"][job["project"]]
+        rid = job["run"]
+        if project.get("auto_merge") is not True:
+            raise ValueError("auto-merge disabled by project operator")
+        t = Tracker(project)
+        url = self.state.db.execute(
+            "select receipt from effects where run=? and kind='review'", (rid,)
+        ).fetchone()[0]
+        path, review = t.review(url)
+        run_dir = self.root / "runs" / rid
+        head = json.loads((run_dir / "verified.json").read_text())["commit"]
+        base = project.get("base", "main")
+        current_head = review["head"]["sha"] if t.gh else review["sha"]
+        target = review["base"]["ref"] if t.gh else review["target_branch"]
+        if current_head != head or target != base:
+            raise ValueError("review head or target differs from verified assignment")
+
+        def submit():
+            if not t.selected(job["issue"]):
+                raise ValueError("issue closed or selection label removed")
+            return t.merge(path, head)
+
+        # Validate before writing intent; waiting for checks is not an attempted merge.
+        already = t.merged_commit(review)
+        if not already:
+            t.check_merge(path, review, head, base, project)
+            if not t.selected(job["issue"]):
+                raise ValueError("issue closed or selection label removed")
+        merged = self.effect(rid, "merge", lambda: already, submit)
+        repo = run_dir / "checkout"
+        gitops.git(repo, "fetch", "-q", "origin", f"refs/heads/{base}", tracker=t)
+        gitops.git(repo, "merge-base", "--is-ancestor", merged, "FETCH_HEAD")
+        self.effect(
+            rid,
+            "closure",
+            lambda: "closed" if t.closed(job["issue"]) else None,
+            lambda: t.close_issue(job["issue"]),
+        )
+        self.state.db.execute(
+            "update jobs set phase='done',reason=? where run=?", (url, rid)
+        )
+        self.state.event(rid, "merge reached target; issue closed")
 
     def recover(self, r):
         path = self.root / "runs" / r["id"]
@@ -499,13 +760,15 @@ class Engine:
                         "reason": f"Inspect retained original run files: {type(exc).__name__}"
                     },
                 )
-        for j in db.execute("select * from jobs where phase='publishing'").fetchall():
+        for j in db.execute(
+            "select * from jobs where phase in ('publishing','merging')"
+        ).fetchall():
             if not self.available(j["project"]) or not self.available(
                 "publication/" + j["run"]
             ):
                 continue
             try:
-                self.publish(j)
+                (self.merge if j["phase"] == "merging" else self.publish)(j)
             except Exception as exc:
                 if isinstance(exc, Failure) and exc.status == 429:
                     self.defer(j["project"], max(5, exc.retry_after))
@@ -515,5 +778,7 @@ class Engine:
                     "update jobs set reason=? where run=?", (str(exc)[:180], j["run"])
                 )
         allowed = self.discover() if not self.conf.get("demo") else {("demo", 1)}
-        while rid := self.state.reserve(self.conf.get("slots", 2), allowed):
+        while rid := self.state.reserve(
+            self.conf.get("slots", 2), allowed, self.conf.get("consultant_slots", 1)
+        ):
             self.start(rid)

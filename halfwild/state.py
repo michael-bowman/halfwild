@@ -50,13 +50,36 @@ class State:
           PRIMARY KEY(project,issue));
         CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, project TEXT, issue INTEGER,
           agent TEXT, model TEXT, state TEXT, pid INTEGER, birth TEXT, created REAL, result TEXT);
-        CREATE UNIQUE INDEX IF NOT EXISTS project_slot ON runs(project)
-          WHERE state IN ('reserved','accepted','uncertain');
         CREATE TABLE IF NOT EXISTS effects(run TEXT, kind TEXT, state TEXT, receipt TEXT,
           PRIMARY KEY(run,kind));
         CREATE TABLE IF NOT EXISTS backoff(project TEXT PRIMARY KEY,until REAL);
+        CREATE TABLE IF NOT EXISTS project_identity(name TEXT PRIMARY KEY,tracker TEXT,repo TEXT, UNIQUE(tracker,repo));
+        CREATE TABLE IF NOT EXISTS route_holds(key TEXT PRIMARY KEY,reason TEXT,until REAL);
+        CREATE TABLE IF NOT EXISTS job_routes(project TEXT,issue INTEGER,route TEXT,PRIMARY KEY(project,issue));
+        CREATE TABLE IF NOT EXISTS assignments(run TEXT PRIMARY KEY,route TEXT,role TEXT);
+        CREATE TABLE IF NOT EXISTS consultation_misses(project TEXT,issue INTEGER,level INTEGER,
+          route_key TEXT,attempts INTEGER,reason TEXT, PRIMARY KEY(project,issue,level,route_key));
+        CREATE TABLE IF NOT EXISTS consultations(project TEXT,issue INTEGER,level INTEGER,
+          question TEXT,advice TEXT,worker TEXT,ladder TEXT, PRIMARY KEY(project,issue,level));
         CREATE TABLE IF NOT EXISTS events(at REAL,run TEXT,event TEXT);
         """)
+
+        # Serialize the additive migration with other controller/worker connections.
+        self.db.execute("begin immediate")
+        try:
+            if "role" not in {
+                r["name"] for r in self.db.execute("pragma table_info(runs)")
+            }:
+                self.db.execute(
+                    "alter table runs add column role TEXT NOT NULL DEFAULT 'worker'"
+                )
+                self.db.execute("drop index if exists project_slot")
+            self.db.execute("""create unique index if not exists project_slot on runs(project)
+                             where role='worker' and state in ('reserved','accepted','uncertain')""")
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
 
     def event(self, run, action):
         self.db.execute("insert into events values(?,?,?)", (time.time(), run, action))
@@ -76,34 +99,49 @@ class State:
                 ),
             )
 
-    def reserve(self, limit, allowed):
+    def reserve(self, limit, allowed, consultant_limit=1):
         self.db.execute("BEGIN IMMEDIATE")
         try:
             active = {
                 r[0]
                 for r in self.db.execute(
-                    "select project from runs where state in ('reserved','accepted','uncertain')"
+                    "select project from runs where role='worker' and state in ('reserved','accepted','uncertain')"
                 )
             }
+            advisers = self.db.execute(
+                "select count(*) from runs where role='consultant' and state in ('reserved','accepted','uncertain')"
+            ).fetchone()[0]
+
+            def free(row):
+                spec = json.loads(row["spec"])
+                route = spec.get("routing")
+                if (
+                    route
+                    and self.db.execute(
+                        """select 1 from route_holds where key in (?,?)
+                                    and (until is null or until>?) limit 1""",
+                        (route["key"], route["auth_key"], time.time()),
+                    ).fetchone()
+                ):
+                    return False
+                if spec.get("role") == "consultant":
+                    return advisers < consultant_limit
+                return row["project"] not in active and len(active) < limit
+
             rows = self.db.execute(
                 "select * from jobs where phase='queued' order by json_extract(spec,'$.priority'),issue,project"
             ).fetchall()
             j = next(
-                (
-                    r
-                    for r in rows
-                    if (r["project"], r["issue"]) in allowed
-                    and r["project"] not in active
-                ),
+                (r for r in rows if (r["project"], r["issue"]) in allowed and free(r)),
                 None,
             )
-            if len(active) >= limit or j is None:
+            if j is None:
                 self.db.commit()
                 return None
             rid = str(uuid.uuid4())
             spec = json.loads(j["spec"])
             self.db.execute(
-                "insert into runs values(?,?,?,?,?,?,NULL,NULL,?,NULL)",
+                "insert into runs values(?,?,?,?,?,?,NULL,NULL,?,NULL,?)",
                 (
                     rid,
                     j["project"],
@@ -112,15 +150,40 @@ class State:
                     spec["model"],
                     "reserved",
                     time.time(),
+                    spec.get("role", "worker"),
                 ),
             )
             self.db.execute(
                 "update jobs set phase='running',run=?,reason='' where project=? and issue=?",
                 (rid, j["project"], j["issue"]),
             )
+            self.db.execute(
+                "insert into assignments values(?,?,?)",
+                (rid, json.dumps(spec.get("routing", {})), spec.get("role", "worker")),
+            )
             self.event(rid, "reserved")
             self.db.commit()
             return rid
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def release_pin(self, project, issue, reason):
+        self.db.execute("begin immediate")
+        try:
+            job = self.db.execute(
+                "select phase from jobs where project=? and issue=?", (project, issue)
+            ).fetchone()
+            if not job or job["phase"] not in ("waiting", "queued"):
+                raise ValueError(
+                    "only a waiting or queued item can change its accepted route"
+                )
+            if not self.db.execute(
+                "delete from job_routes where project=? and issue=?", (project, issue)
+            ).rowcount:
+                raise ValueError("item has no accepted route pin")
+            self.event(None, f"operator reroute {project}#{issue}: {reason[:180]}")
+            self.db.commit()
         except BaseException:
             self.db.rollback()
             raise
@@ -141,6 +204,10 @@ class State:
             "blocked": "waiting",
             "failed": "failed",
             "uncertain": "uncertain",
+            "rejected": "waiting",
+            "consult": "waiting",
+            "advised": "waiting",
+            "advice_missing": "waiting",
         }
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -149,6 +216,76 @@ class State:
                 (status, json.dumps(result), rid),
             ).rowcount
             if changed:
+                assignment = self.db.execute(
+                    "select route from assignments where run=?", (rid,)
+                ).fetchone()
+                route = json.loads(assignment[0]) if assignment else {}
+                if status in ("ready", "blocked", "consult") and route:
+                    self.db.execute(
+                        """insert or ignore into job_routes select project,issue,?
+                                    from runs where id=? and role='worker'""",
+                        (json.dumps(route), rid),
+                    )
+                if (
+                    status in ("advice_missing", "rejected")
+                    and result["reason"] != "dedicated authentication profile busy"
+                ):
+                    job = self.db.execute(
+                        "select project,issue,spec from jobs where run=?", (rid,)
+                    ).fetchone()
+                    spec = json.loads(job["spec"])
+                    if spec.get("role") == "consultant":
+                        self.db.execute(
+                            """insert into consultation_misses values(?,?,?,?,?,?)
+                            on conflict(project,issue,level,route_key) do update set attempts=attempts+excluded.attempts,reason=excluded.reason""",
+                            (
+                                job["project"],
+                                job["issue"],
+                                len(spec["history"]),
+                                route["key"],
+                                spec.get("consultant_attempts", 2)
+                                if status == "advice_missing"
+                                else 1,
+                                result["reason"],
+                            ),
+                        )
+                if status == "rejected" and route:
+                    self.db.execute(
+                        "insert or replace into route_holds values(?,?,?)",
+                        (
+                            route["auth_key"]
+                            if result.get("account_limit")
+                            else route["key"],
+                            result["reason"],
+                            result.get("until"),
+                        ),
+                    )
+                if status in ("consult", "advised"):
+                    job = self.db.execute(
+                        "select * from jobs where run=?", (rid,)
+                    ).fetchone()
+                    if status == "consult":
+                        self.db.execute(
+                            "insert into consultations values(?,?,?,?,NULL,?,?)",
+                            (
+                                job["project"],
+                                job["issue"],
+                                result["level"],
+                                json.dumps(result["question"]),
+                                json.dumps(route),
+                                json.dumps(result["ladder"]),
+                            ),
+                        )
+                    else:
+                        self.db.execute(
+                            "update consultations set advice=? where project=? and issue=? and level=? and advice is null",
+                            (
+                                result["advice"],
+                                job["project"],
+                                job["issue"],
+                                result["level"],
+                            ),
+                        )
                 self.db.execute(
                     """update jobs set phase=case when phase='draining' then ? else ? end,
                     reason=case when phase='draining' then reason || '; original run retained: ' || ? else ? end,

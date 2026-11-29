@@ -157,3 +157,134 @@ class Tracker:
                 {"body": f"Fix verified and ready for review: {url}\n\n{marker}"},
             )["id"]
         )
+
+    def review(self, url):
+        pattern = r"/pull/(\d+)" if self.gh else r"/-/merge_requests/(\d+)"
+        match = re.fullmatch(
+            re.escape(f"https://{self.host}/{self.repo}") + pattern, url
+        )
+        if not match:
+            raise ValueError("unexpected review identity")
+        path = ("/pulls/" if self.gh else "/merge_requests/") + match[1]
+        return path, self.call(path)
+
+    def merged_commit(self, review):
+        if review.get("merged") or review.get("state") == "merged":
+            return (
+                review.get("merge_commit_sha")
+                or review.get("squash_commit_sha")
+                or (review.get("head", {}).get("sha") if self.gh else review.get("sha"))
+            )
+        return None
+
+    def check_merge(self, path, review, head, base, project):
+        """Check exact-head policy before the tracker's own atomic SHA guard."""
+        required = set(project.get("required_checks", []))
+        if self.gh:
+            if review["head"]["sha"] != head or review["base"]["ref"] != base:
+                raise ValueError("review head or target changed")
+            if review["state"] != "open" or review.get("draft"):
+                raise ValueError("review closed or draft")
+            if (
+                review.get("mergeable") is not True
+                or review.get("mergeable_state") != "clean"
+            ):
+                raise ValueError(
+                    "tracker merge policy: " + str(review.get("mergeable_state"))
+                )
+            if required:
+                # Fail closed if separate status/check producers use the same name
+                # with conflicting outcomes. Query the exact verified commit.
+                observations = {}
+                for page in range(1, 1001):
+                    result = self.call(
+                        f"/commits/{head}/status?per_page=100&page={page}"
+                    )
+                    states = result["statuses"]
+                    for status in states:
+                        observations.setdefault(status["context"], []).append(
+                            status["state"] == "success"
+                        )
+                    if len(states) < 100:
+                        break
+                for page in range(1, 1001):
+                    result = self.call(
+                        f"/commits/{head}/check-runs?filter=latest&per_page=100&page={page}"
+                    )
+                    runs = result["check_runs"]
+                    for check in runs:
+                        observations.setdefault(check["name"], []).append(
+                            check["head_sha"] == head
+                            and check["conclusion"] == "success"
+                        )
+                    if len(runs) < 100:
+                        break
+                passing = {name for name, states in observations.items() if all(states)}
+                if required - passing:
+                    raise ValueError(
+                        "missing passing checks: "
+                        + ", ".join(sorted(required - passing))
+                    )
+            if project.get("min_approvals", 0):
+                votes = {}
+                for v in self.pages(path + "/reviews"):
+                    if v["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                        votes[v["user"]["id"]] = (v["state"], v["commit_id"])
+                if (
+                    sum(v == ("APPROVED", head) for v in votes.values())
+                    < project["min_approvals"]
+                ):
+                    raise ValueError("waiting for approval on verified head")
+        else:
+            if review["sha"] != head or review["target_branch"] != base:
+                raise ValueError("review head or target changed")
+            if (
+                review["state"] != "opened"
+                or review.get("draft")
+                or review.get("detailed_merge_status") != "mergeable"
+            ):
+                raise ValueError(
+                    "tracker merge policy: " + str(review.get("detailed_merge_status"))
+                )
+            if required:
+                pipeline = review.get("head_pipeline") or {}
+                if pipeline.get("sha") != head or pipeline.get("status") != "success":
+                    raise ValueError("waiting for successful verified-head pipeline")
+                jobs = self.pages(f"/pipelines/{pipeline['id']}/jobs")
+                passing = {j["name"] for j in jobs if j["status"] == "success"}
+                if required - passing:
+                    raise ValueError(
+                        "missing passing checks: "
+                        + ", ".join(sorted(required - passing))
+                    )
+            if project.get("min_approvals", 0):
+                if self.call("/approvals").get("reset_approvals_on_push") is not True:
+                    raise ValueError(
+                        "exact-head approval requires the project to reset approvals on push"
+                    )
+                approvals = self.call(path + "/approvals")
+                if len(approvals.get("approved_by", [])) < project["min_approvals"]:
+                    raise ValueError("waiting for review approval")
+
+    def merge(self, path, head):
+        data = {"sha": head}
+        if self.gh:
+            data["merge_method"] = "merge"
+        result = self.call(path + "/merge", "PUT", data)
+        if self.gh:
+            if not result.get("merged"):
+                raise ValueError("tracker did not confirm merge")
+            return result["sha"]
+        if result.get("state") != "merged":
+            raise ValueError("tracker has not confirmed merge")
+        return result.get("merge_commit_sha") or result.get("squash_commit_sha") or head
+
+    def close_issue(self, n):
+        result = self.call(
+            f"/issues/{n}",
+            "PATCH" if self.gh else "PUT",
+            {"state": "closed"} if self.gh else {"state_event": "close"},
+        )
+        if result["state"] != "closed":
+            raise ValueError("issue closure not confirmed")
+        return "closed"

@@ -42,3 +42,35 @@ else:raise AssertionError('writable agent checkout')
             f.write_text("before")
             self.assertEqual(verify(root, ["sh", "-c", "echo after >code"]), 0)
             self.assertEqual(f.read_text(), "before")
+
+    def test_dedicated_claude_profile_retains_cli_rotation_only_when_enabled(self):
+        from halfwild.agents import run_agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "runs" / "fixture" / "work"
+            work.mkdir(parents=True)
+            profile = root / "test-profile"
+            (profile / ".claude").mkdir(parents=True)
+            marker = profile / ".claude" / "revision"
+            marker.write_text("1")
+            code = """from pathlib import Path
+import json
+p=Path.home()/'.claude/revision'
+p.write_text(str(int(p.read_text())+1))
+print(json.dumps({'type':'result','result':'{"advice":"sample"}'}))"""
+            cfg = dict(command=["python3", "-c", code], profile=str(profile))
+            for persistent, expected in [(False, "1"), (True, "2"), (True, "3")]:
+                cfg["persist_claude_login"] = persistent
+                reply = run_agent(
+                    "claude",
+                    cfg,
+                    "sample",
+                    "fixture",
+                    work,
+                    "demo",
+                    lambda: None,
+                    lambda: None,
+                )
+                self.assertEqual(reply, {"advice": "sample"})
+                self.assertEqual(marker.read_text(), expected)

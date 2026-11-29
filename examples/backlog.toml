@@ -1,0 +1,63 @@
+slots = 2
+consultant_slots = 1
+interval = 30
+default_profile = "patch"
+
+[projects.client]
+tracker = "github"
+repo = "your-org/client"
+token_env = "HALFWILD_GITHUB_TOKEN"
+base = "main"
+enabled_profiles = ["patch", "second"]
+default_profile = "second"
+auto_merge = false
+context = ["src/*.py", "tests/*.py"]
+editable = ["src/*.py"]
+test = ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"]
+
+[projects.service]
+tracker = "gitlab"
+repo = "your-group/service"
+token_env = "HALFWILD_GITLAB_TOKEN"
+base = "main"
+enabled_profiles = ["patch", "second"]
+consultants = ["second", "patch"]
+auto_merge = true
+required_checks = ["verify"]
+context = ["src/*.py", "tests/*.py"]
+editable = ["src/*.py"]
+test = ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"]
+
+[profiles.patch]
+adapter = "codex"
+model = "gpt-5.6-luna"
+auth = "coding-subscription"
+fallbacks = ["second"]
+
+[profiles.second]
+adapter = "claude"
+model = "claude-haiku-5-5"
+auth = "consulting-subscription"
+
+[auth_profiles.coding-subscription]
+method = "subscription"
+profile = "~/.config/halfwild/profiles/codex"
+
+[auth_profiles.consulting-subscription]
+method = "subscription"
+profile = "~/.config/halfwild/profiles/claude"
+persist_claude_login = true
+
+[agents.codex]
+command = ["/opt/codex/bin/codex"]
+model = "gpt-5.6-luna"
+profile = "~/.config/halfwild/profiles/codex"
+[agents.codex.mounts]
+"/opt/codex" = "~/.local/share/halfwild/codex"
+
+[agents.claude]
+command = ["/opt/bin/claude"]
+model = "claude-haiku-5-5"
+profile = "~/.config/halfwild/profiles/claude"
+[agents.claude.mounts]
+"/opt/bin/claude" = "~/.local/bin/claude"

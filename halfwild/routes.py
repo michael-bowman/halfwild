@@ -1,0 +1,162 @@
+"""Operator-owned route selection. Tracker labels contain names only."""
+
+import hashlib
+import json
+import time
+
+
+class Unavailable(ValueError):
+    pass
+
+
+class Rejected(RuntimeError):
+    """The CLI reported a definitive route rejection before useful model output."""
+
+    def __init__(self, reason, delay=None, account_limit=False):
+        super().__init__(reason)
+        self.delay = delay
+        self.account_limit = account_limit
+
+
+def definition(conf, alias, legacy=False):
+    profiles = conf.get("profiles", {})
+    if alias in profiles and not legacy:
+        route = profiles[alias]
+        adapter = route["adapter"]
+        runtime = conf["agents"][adapter]
+        auth_config = conf["auth_profiles"][route["auth"]]
+        config = dict(runtime, profile=auth_config["profile"], named_route=True)
+        if auth_config.get("persist_claude_login") is True:
+            if adapter not in ("claude", "openclaw"):
+                raise Unavailable("persist_claude_login requires a Claude CLI backend")
+            config["persist_claude_login"] = True
+        method = auth_config.get("method", "subscription")
+        if method not in ("subscription", "api"):
+            raise Unavailable("unknown authentication method")
+        if method == "subscription" and any(
+            k.endswith(("_API_KEY", "_AUTH_TOKEN"))
+            or k in ("AWS_ACCESS_KEY_ID", "GOOGLE_APPLICATION_CREDENTIALS")
+            for k in config.get("env", {})
+        ):
+            raise Unavailable(
+                "subscription profile has incompatible credential environment"
+            )
+        model = route["model"]
+        auth = route["auth"]
+    else:
+        adapter = alias
+        config = conf.get("agents", {}).get(adapter, {})
+        if not config:
+            raise Unavailable("unconfigured or ambiguous agent")
+        model = config.get("model", "")
+        auth = "legacy:" + adapter
+        method = "operator-profile"
+    identity = [adapter, model, auth, method, config]
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    auth_key = (
+        "auth:"
+        + hashlib.sha256(json.dumps([auth, config.get("profile")]).encode()).hexdigest()
+    )
+    return dict(
+        route=alias,
+        agent=adapter,
+        model=model,
+        auth=auth,
+        method=method,
+        key=key,
+        auth_key=auth_key,
+    ), config
+
+
+def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted=()):
+    profiles = conf.get("profiles", {})
+    enabled = project.get("enabled_profiles", [])
+    selections = [v for v in labels if v.startswith(("profile:", "agent:"))]
+    if consultant:
+        alias = consultant
+    elif pinned:
+        alias = pinned["route"]
+    elif len(selections) > 1:
+        raise Unavailable("conflicting agent or model profile selections")
+    elif selections:
+        label, alias = selections[0].split(":", 1)
+        if enabled and label == "agent":
+            matches = [
+                p for p in enabled if profiles.get(p, {}).get("adapter") == alias
+            ]
+            if len(matches) != 1:
+                raise Unavailable("agent label requires one enabled matching profile")
+            alias = matches[0]
+        if label == "profile" and alias not in enabled:
+            raise Unavailable("profile is not enabled for this project")
+    else:
+        alias = (
+            project.get("default_profile")
+            or project.get("agent")
+            or conf.get("default_profile", "codex")
+        )
+    legacy = (
+        bool(pinned.get("legacy"))
+        if pinned
+        else (
+            not enabled
+            and not consultant
+            and not project.get("default_profile")
+            and (
+                bool(selections and selections[0].startswith("agent:"))
+                or "agent" in project
+                or not conf.get("default_profile")
+            )
+            and alias in conf.get("agents", {})
+        )
+    )
+    if (
+        not legacy
+        and (enabled or alias in profiles or consultant)
+        and alias not in enabled
+    ):
+        raise Unavailable("route is not enabled for this project")
+    candidates = [alias]
+    if not pinned and not legacy:
+        candidates.extend(profiles.get(alias, {}).get("fallbacks", []))
+    reasons = []
+    for name in dict.fromkeys(candidates):
+        if name != alias and name not in enabled:
+            continue
+        if not legacy and name not in profiles:
+            reasons.append(f"{name}: missing named profile")
+            continue
+        try:
+            route, _ = definition(conf, name, legacy=legacy)
+        except (KeyError, Unavailable) as exc:
+            reasons.append(f"{name}: unavailable configuration ({exc})")
+            continue
+        if route["key"] in exhausted:
+            reasons.append(f"{name}: consultation attempts exhausted at this level")
+            continue
+        if (
+            name != alias
+            and route["method"] == "api"
+            and project.get("allow_api_fallback") is not True
+        ):
+            reasons.append(f"{name}: billable fallback disabled")
+            continue
+        if pinned and not consultant and pinned["key"] != route["key"]:
+            raise Unavailable(
+                "accepted worker route changed; restore its original configuration"
+            )
+        held = db.execute(
+            "select reason,until from route_holds where key in (?,?) and (until is null or until>?) order by until limit 1",
+            (route["key"], route["auth_key"], time.time()),
+        ).fetchone()
+        if not held:
+            return dict(route, primary=alias, legacy=legacy)
+        reasons.append(
+            f"{name}: {held['reason']}"
+            + (
+                f" until {int(held['until'])} UTC epoch"
+                if held["until"]
+                else "; correct route or release hold"
+            )
+        )
+    raise Unavailable("waiting for route: " + ", ".join(reasons))

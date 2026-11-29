@@ -1,62 +1,60 @@
 # HalfWild
 
-I wanted to be able to label a bug, go work on another project, and come back to a patch I could review. HalfWild grew out of the dispatcher I run on my own VPS to do that.
+HalfWild manages a backlog of coding issues across GitHub and GitLab. Give each project a coding agent, a test command and a merge policy. The Linux dispatcher selects issues, runs the agents, verifies their changes and links each fix to its issue. State lives in embedded SQLite. There is no database server to install.
 
-HalfWild runs on Linux and gives your coding agents a shared queue in GitHub or GitLab. Label an issue `halfwild`, and it hands the work to Codex CLI, Claude Code, OpenCode, or OpenClaw. You choose which files the agent can edit and which test command the fix has to pass. HalfWild links the resulting pull request or merge request back to the issue. You decide what lands.
+For example, Claude Code can work on a GitHub client while Codex CLI works on a GitLab service. The client opens a pull request for human review. The service can merge a verified change automatically, confirm that it reached the target branch, close its issue and start the next dependent fix from the updated code. Independent issues can proceed while a review or dependency is outstanding.
 
-## Watch a job survive a restart
+## Install and try a restart
 
-Suppose the dispatcher stops just after an agent accepts a job. Should it start another agent when it comes back? Try the demo and watch what happens.
-
-On Linux with Git and Python 3.11 or later, run
+On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.1.0 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.2.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
 halfwild demo
 ```
 
-The demo hands a simulated issue to a worker, kills the dispatcher, and starts it again. Look for a final `PASS`. The replacement dispatcher finds the original worker, verifies the fix, and records exactly one simulated review. The demo uses temporary state and needs no accounts, credentials, or model calls.
+The demo starts a worker, kills the dispatcher after the worker accepts the job and restarts the dispatcher on its saved state. A final `PASS` confirms one worker and one simulated review. It runs without accounts or model credentials.
 
-## Give it a real issue
+## Connect projects
 
-Start with a small fix to an existing file. Say your CLI accepts `--workers 0` and you already have a failing test for it. Give the agent the parser to edit, keep the test outside its allowed paths, and label the issue `halfwild` and `agent:claude`. Claude Code proposes a parser change. HalfWild runs the original test before opening the review.
+Install bubblewrap and the agent CLIs you intend to use. [The adapter guide](docs/adapters.md) covers private login profiles and executable mounts for Codex CLI, Claude Code, OpenCode and OpenClaw. Start a single repository with [examples/config.toml](examples/config.toml) or copy the complete [two-project configuration](examples/backlog.toml):
 
-<details>
-<summary>Connect your first GitHub or GitLab repository</summary>
+```sh
+install -Dm600 examples/backlog.toml ~/.config/halfwild/config.toml
+```
 
-1. **Connect a repository.** With HalfWild installed, add bubblewrap and your chosen agent CLI. From the HalfWild checkout, copy the [example configuration](examples/config.toml) for a first-time setup.
+Set the two repository names, token environment variables, executable locations, test commands and model names for your accounts. In the example, the GitLab project requires a passing CI job named `verify`. Run `halfwild doctor` to check connections and CLIs, then `halfwild serve`. A [systemd user unit](examples/halfwild.service) is included.
 
-   ```sh
-   install -Dm600 examples/config.toml "$HOME/.config/halfwild/config.toml"
-   ```
+Label a small issue `halfwild`. The dispatcher can propose edits to existing files matched by the project's editable paths. A lower numeric priority such as `priority:1` runs first. Use `Depends on: #17` to wait for another issue in the same repository.
 
-2. **Define the job.** In the config, set the tracker, repository, base branch, agent model, editable paths, and test command. Give the dispatcher its named tracker token through the environment. For a private GitHub repo it needs access to contents, issues, and pull requests. For a private GitLab project it needs repository and API access. Set up the agent’s authenticated profile and runtime mounts using the [adapter guide](docs/adapters.md).
+## Routes, advice and reviews
 
-3. **Start the dispatcher.** Run `halfwild doctor` to check the connection, sandbox, and CLI version, then `halfwild serve` to run in the foreground. To run the [systemd user service](examples/halfwild.service) instead, supply the mode-`0600` environment file named in the unit, then run these commands from the checkout.
+A profile names an adapter, exact model and operator-provisioned login. For example, the two-project configuration includes these settings:
 
-   ```sh
-   install -Dm644 examples/halfwild.service ~/.config/systemd/user/halfwild.service
-   systemctl --user daemon-reload
-   systemctl --user enable --now halfwild
-   ```
+```toml
+[profiles.patch]
+adapter = "codex"
+model = "gpt-5.6-luna"
+auth = "coding-subscription"
+fallbacks = ["second"]
 
-4. **Label the issue.** Add `halfwild`. To choose the agent for this job, also add `agent:codex`, `agent:claude`, `agent:opencode`, or `agent:openclaw`. Once the patch passes verification, HalfWild pushes a branch and links the review on the issue.
+[profiles.second]
+adapter = "claude"
+model = "claude-haiku-5-5"
+auth = "consulting-subscription"
+```
 
-</details>
+An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults. Each project lists the profiles it permits. An explicitly rejected model can fall back to the next permitted route. When acceptance is uncertain, HalfWild retains the original execution for reconciliation. Subscription profiles use dedicated logins. A fallback to a profile declared as billable API authentication requires an additional operator setting.
 
-## When work has to wait
+Consultation is optional. The service example sets `consultants = ["second", "patch"]`. A worker can ask for advice with the code it saw, the attempted fix and its observed result. HalfWild saves the discussion with the issue. If the first answer fails, the next consultant sees that answer and the new evidence. A waiting issue releases its coding slot.
 
-If issue #18 depends on #12, put `Depends on: #12` in the description of #18. Even with a single worker slot, an unrelated issue can run while #18 waits. Once #12 closes, #18 becomes eligible again. You can also hold an issue with the `halfwild:blocked` label.
+Review-only is the default. On an explicitly enabled project, automatic merge checks the verified revision and the tracker's merge conditions. `halfwild status` shows active work and waits. `halfwild explain service 17` includes the chosen route, original runs and publication receipts. See the [recovery guide](docs/recovery.md) for uncertain outcomes and operator commands.
 
-Run `halfwild status` to see the queue. Run `halfwild explain example 17` to inspect issue #17 in the configured project named `example`. If the dispatcher can’t establish what happened to a model call, it preserves the run for inspection and waits for you to authorize another attempt. To cancel a job, remove its selection label or close the issue. See the [recovery guide](docs/recovery.md) for what happens to work already in progress.
+## Verification
 
-## What’s been tested
-
-All four agents completed live runs on both GitHub and GitLab. Each run started with a failing test, produced one linked review, and passed the original test in an independent checkout. OpenCode was tested standalone and OpenClaw through its embedded native Claude route. The [compatibility report](docs/compatibility.md) records the versions and operating modes.
-
-The local suite and restart demo run in CI without model credentials. To run the suite from the checkout, use `python3 -m unittest discover -s tests -v`.
+Run `python3 -m unittest discover -s tests -v` for the model-free suite. The [release matrix](docs/release-matrix.md) lists acceptance cases and the [compatibility report](docs/compatibility.md) records live results by version. Agent CLIs and model availability depend on the operator's account.
 
 [MIT License](LICENSE)

@@ -1,7 +1,11 @@
 """Agent sessions propose bounded edits. Host-side code owns Git, tests and publication."""
 
 import fnmatch
+import fcntl
+from contextlib import ExitStack
 import json
+import re
+from .routes import Rejected
 import subprocess
 import tempfile
 import threading
@@ -28,11 +32,18 @@ def files(work, patterns):
     return found
 
 
+class InvalidReply(ValueError):
+    """A completed model response could not be used as structured output."""
+
+
 def parse_reply(text):
     text = text.strip()
     if text.startswith("```") and text.endswith("```"):
         text = text.split("\n", 1)[1].rsplit("```", 1)[0]
-    return json.loads(text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        raise InvalidReply("completed response contained invalid JSON") from None
 
 
 def apply(work, patterns, edits):
@@ -157,16 +168,191 @@ def decode(kind, lines):
     return "\n".join(x["text"] for x in d["payloads"] if x.get("text"))
 
 
+def route_error(lines):
+    """Only CLI error envelopes are fallback authority."""
+    terminal = []
+    # OpenClaw returns one pretty-printed terminal envelope rather than JSONL.
+    try:
+        envelope = json.loads("".join(lines))
+    except ValueError:
+        envelope = None
+    if (
+        isinstance(envelope, dict)
+        and isinstance(envelope.get("error"), dict)
+        and not envelope.get("result")
+        and not envelope.get("payloads")
+    ):
+        terminal.append(envelope["error"])
+    useful = False
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if (
+            kind in ("text", "content_block_delta")
+            or (event.get("item") or {}).get("type") == "agent_message"
+        ):
+            useful = True
+        if kind == "assistant" and not event.get("error"):
+            useful = True
+        if kind == "assistant" and event.get("error"):
+            terminal.append(event["error"])
+        if kind in ("error", "turn.failed") or (
+            kind == "result" and event.get("is_error")
+        ):
+            terminal.append(
+                event.get("error") or event.get("message") or event.get("result")
+            )
+    if useful:
+        return
+    message = json.dumps(terminal).lower()
+    if any(
+        x in message
+        for x in (
+            "authentication_error",
+            "authentication_failed",
+            "invalid_grant",
+            "oauth token has expired",
+            "invalid authentication credentials",
+            "invalid authentication token",
+            "invalid bearer token",
+            "failed to authenticate",
+            "invalid api key",
+            "not logged in",
+        )
+    ):
+        raise Rejected(
+            "authentication rejected; refresh the selected profile",
+            None,
+            account_limit=True,
+        )
+    if any(
+        x in message
+        for x in (
+            "model_not_found",
+            "providermodelnotfounderror",
+            "model has been deprecated",
+            "model has been retired",
+            "model not found",
+            "unknown model",
+            "model is not supported",
+            "model is not available",
+            "model does not exist",
+            "model you specified",
+            "model is unsupported",
+            "does not support the model",
+            "is not supported when using",
+        )
+    ):
+        raise Rejected("model unavailable")
+    if "agent harness runtime" in message and "is unavailable" in message:
+        raise Rejected("adapter runtime unavailable")
+    if any(
+        x in message
+        for x in (
+            "rate_limit_exceeded",
+            "rate limit reached",
+            "usage_limit_reached",
+            "usage limit has been reached",
+        )
+    ):
+        reset = re.search(r"(?:retry.after|retry in)[^0-9]{0,8}(\d+)", message)
+        absolute = re.search(r"resets_at[^0-9]{0,8}(\d{10})", message)
+        if absolute:
+            import time
+
+            delay = max(1, int(absolute[1]) - time.time())
+        else:
+            delay = max(1, int(reset[1])) if reset else 300
+        raise Rejected(
+            "provider usage limit",
+            delay,
+            account_limit="usage_limit" in message or "usage limit" in message,
+        )
+
+
+def observed_models(kind, lines):
+    """Collect provider-reported model names from native envelopes when available."""
+    candidates = []
+    if kind == "openclaw":
+        try:
+            obj = json.loads("".join(lines))
+            meta = obj.get("result", obj).get("meta", {}).get("agentMeta", {})
+            candidates.append(meta.get("model"))
+        except (ValueError, AttributeError):
+            pass
+    else:
+        for line in lines:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if (
+                kind == "claude"
+                and obj.get("type") == "system"
+                and obj.get("subtype") == "init"
+            ):
+                candidates.append(obj.get("model"))
+            elif kind == "claude" and obj.get("type") == "result":
+                candidates.extend((obj.get("modelUsage") or {}).keys())
+            elif kind == "codex" and obj.get("type") in (
+                "thread.started",
+                "turn.started",
+            ):
+                candidates.append(obj.get("model"))
+    return sorted(
+        {
+            v
+            for v in candidates
+            if isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,150}", v)
+        }
+    )
+
+
 def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
     # Each project has at most one executing worker; each invocation gets a private prompt.
     from shutil import copytree
 
     runtime_root = work.parents[2] / "runtime"
     runtime_root.mkdir(mode=0o700, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=rid + "-", dir=runtime_root) as tmp:
+    with ExitStack() as stack:
+        tmp = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix=rid + "-", dir=runtime_root)
+        )
         home = Path(tmp)
-        profile = Path(cfg["profile"]).expanduser().resolve(strict=True)
-        copytree(profile, home, dirs_exist_ok=True)
+        profile = Path(cfg["profile"]).expanduser()
+        if cfg.get("named_route") and not profile.is_dir():
+            raise Rejected("configured login profile unavailable")
+        profile = profile.resolve(strict=True)
+        claude_dir = None
+        if cfg.get("persist_claude_login") is True:
+            claude_dir = profile / ".claude"
+            if not claude_dir.is_dir() or claude_dir.is_symlink():
+                raise ValueError("expected private Claude profile directory")
+            # One CLI at a time can rotate this dedicated subscription's refresh token.
+            lock = stack.enter_context(
+                (claude_dir / ".halfwild-session.lock").open("a")
+            )
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Rejected("dedicated authentication profile busy", 5) from None
+        copytree(
+            profile,
+            home,
+            dirs_exist_ok=True,
+            ignore=(
+                lambda p, n: [".claude"] if claude_dir and Path(p) == profile else []
+            ),
+        )
+        if claude_dir:
+            (home / ".claude").mkdir(mode=0o700)
         (home / "request.txt").write_text(request)
         env = cfg.get("env", {})
         args = command(
@@ -175,6 +361,7 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
             home=home,
             mounts=cfg.get("mounts", {}).items(),
             env=env,
+            claude_dir=claude_dir,
         )
         with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
             inp.write(request.encode() if kind in ("codex", "claude") else b"")
@@ -215,6 +402,7 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
                             accepted = True
                 code = proc.wait()
                 timeout.cancel()
+            route_error(lines)
             if code:
                 err.seek(0)
                 msg = (
@@ -252,6 +440,12 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
                     "CLI failure",
                 )
                 raise RuntimeError(f"{kind} exit {code}: {category}")
+        evidence = {
+            "adapter": kind,
+            "requested_model": model,
+            "reported_models": observed_models(kind, lines),
+        }
+        (work.parent / "native-route.json").write_text(json.dumps(evidence))
         reply = decode(kind, lines)
         if not accepted:
             ack()

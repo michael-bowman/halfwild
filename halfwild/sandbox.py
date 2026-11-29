@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 
-def command(work, argv, *, home=None, mounts=(), env=None):
+def command(work, argv, *, home=None, mounts=(), env=None, claude_dir=None):
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise RuntimeError("install bubblewrap for live execution")
@@ -37,6 +37,8 @@ def command(work, argv, *, home=None, mounts=(), env=None):
     )
     if home:
         args.extend(["--bind", str(home), "/home/agent"])
+        if claude_dir is not None:
+            args.extend(["--bind", str(claude_dir), "/home/agent/.claude"])
     else:
         args.extend(["--dir", "/home/agent"])
     for dst, src in mounts:

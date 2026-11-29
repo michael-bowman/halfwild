@@ -19,13 +19,14 @@ from .tracker import Tracker
 DEFAULT = Path.home() / ".local/state/halfwild"
 
 
-def serve(cfg, root, once=False):
+def serve(cfg, root, once=False, config_path=None):
     engine = Engine(cfg, root)
     with (root / "controller.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         endpoint = root / "control.sock"
         endpoint.unlink(missing_ok=True)
         stop = False
+        config_error = None
 
         def halt(*_):
             nonlocal stop
@@ -39,7 +40,23 @@ def serve(cfg, root, once=False):
             sock.settimeout(min(60, max(0.1, cfg.get("interval", 10))))
             try:
                 while not stop:
-                    engine.tick()
+                    try:
+                        if config_path:
+                            candidate = tomllib.loads(config_path.read_text())
+                            if candidate != engine.conf:
+                                engine.configure(candidate)
+                                sock.settimeout(
+                                    min(60, max(0.1, candidate.get("interval", 10)))
+                                )
+                        config_error = None
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        message = "configuration unavailable: " + str(exc)[:180]
+                        if config_error != message:
+                            engine.state.event(None, message)
+                            print(message, file=sys.stderr, flush=True)
+                        config_error = message
+                    if not config_error:
+                        engine.tick()
                     if once:
                         break
                     try:
@@ -121,9 +138,23 @@ def main():
     a = sub.add_parser("explain")
     a.add_argument("project")
     a.add_argument("issue", type=int)
+    a = sub.add_parser(
+        "release-route", help="clear an explicit rejection after correcting the route"
+    )
+    a.add_argument("route")
+    a.add_argument("--reason", required=True)
+    a = sub.add_parser(
+        "reroute",
+        help="release the accepted route of a waiting job after operator review",
+    )
+    a.add_argument("project")
+    a.add_argument("issue", type=int)
+    a.add_argument("--reason", required=True)
     a = sub.add_parser("resolve")
     a.add_argument("run")
-    a.add_argument("kind", choices=["agent", "branch", "review", "note"])
+    a.add_argument(
+        "kind", choices=["agent", "branch", "review", "note", "merge", "closure"]
+    )
     a.add_argument(
         "--confirmed-absent",
         required=True,
@@ -143,8 +174,10 @@ def main():
     s = State(root)
     if args.action in ("status", "explain"):
         q = """select j.project,j.issue,j.phase,j.reason,j.run,j.checkpoint,
-               r.agent,r.model,r.state as execution_state,r.pid as original_worker_pid
-               from jobs j left join runs r on r.id=j.run"""
+               r.agent,r.model,r.role,json_extract(a.route,'$.route') as route,
+               json_extract(a.route,'$.primary') as requested_route,json_extract(a.route,'$.auth') as authentication_profile,
+               r.state as execution_state,r.pid as original_worker_pid
+               from jobs j left join runs r on r.id=j.run left join assignments a on a.run=r.id"""
         rows = s.db.execute(
             q
             + (
@@ -167,10 +200,23 @@ def main():
                 print(
                     f'halfwild --root "{root}" resolve {job["run"]} agent --confirmed-absent "evidence reference"'
                 )
+            for past in s.db.execute(
+                """select r.id,r.role,r.agent,r.model,r.state,json_extract(a.route,'$.route') as route,
+                                       case when r.state='rejected' then json_extract(r.result,'$.reason') end as rejection
+                                       from runs r left join assignments a on a.run=r.id
+                                       where r.project=? and r.issue=? order by r.created""",
+                (args.project, args.issue),
+            ):
+                print(json.dumps(dict(past)))
             for row in s.db.execute(
                 "select kind,state,receipt from effects where run=?", (rows[0]["run"],)
             ):
                 print(json.dumps(dict(row)))
+        return
+    if args.action == "reroute":
+        with (root / "controller.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            s.release_pin(args.project, args.issue, args.reason)
         return
     if args.action == "resolve":
         r = s.db.execute("select * from runs where id=?", (args.run,)).fetchone()
@@ -216,8 +262,26 @@ def main():
             s.db.commit()
         return
     cfg = tomllib.loads(args.config.read_text())
+    if args.action == "release-route":
+        from .routes import definition
+
+        route, _ = definition(cfg, args.route)
+        with (root / "controller.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            s.db.execute("begin immediate")
+            count = s.db.execute(
+                "delete from route_holds where key in (?,?)",
+                (route["key"], route["auth_key"]),
+            ).rowcount
+            s.event(
+                None, "operator released route " + args.route + ": " + args.reason[:180]
+            )
+            s.db.commit()
+        print("Released", count, "route hold(s).")
+        return
     if args.action == "doctor":
         from .sandbox import command
+        from .routes import definition
 
         if not shutil.which("git") or not shutil.which("bwrap"):
             raise RuntimeError("git and bubblewrap required")
@@ -231,14 +295,22 @@ def main():
             )
         with tempfile.TemporaryDirectory() as d:
             subprocess.run(command(Path(d), ["/usr/bin/true"]), check=True)
-            for name, a in cfg["agents"].items():
+            configured = [
+                (name, name, agent)
+                for name, agent in cfg["agents"].items()
+                if "profile" in agent
+            ]
+            for name in cfg.get("profiles", {}):
+                route, runtime = definition(cfg, name)
+                configured.append((name, route["agent"], runtime))
+            for name, adapter, a in configured:
                 profile = Path(a["profile"]).expanduser()
                 if not profile.is_dir():
                     raise ValueError(name + " missing private profile")
                 with tempfile.TemporaryDirectory() as h:
                     argv = command(
                         Path(d),
-                        a.get("command", [name]) + ["--version"],
+                        a.get("command", [adapter]) + ["--version"],
                         home=Path(h),
                         mounts=a.get("mounts", {}).items(),
                         env=a.get("env", {}),
@@ -248,7 +320,7 @@ def main():
                         subprocess.check_output(argv, timeout=60, text=True).strip(),
                     )
         return
-    serve(cfg, root, args.action == "tick")
+    serve(cfg, root, args.action == "tick", args.config)
 
 
 if __name__ == "__main__":
