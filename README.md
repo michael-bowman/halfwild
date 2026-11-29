@@ -1,12 +1,14 @@
 # HalfWild
 
-HalfWild turns labeled GitHub or GitLab issues into tested pull requests or merge requests. Run it as a Linux user service, choose a coding agent, and tell it which files the agent may edit and which command must pass. You review and merge the result.
+I wanted to be able to label a bug, go work on another project, and come back to a patch I could review. HalfWild grew out of the dispatcher I run on my own VPS to do that.
 
-HalfWild is designed for small fixes to existing files. It keeps a durable record of the worker, its proposed changes and the tracker updates, so an interrupted controller can resume work.
+HalfWild runs on Linux and gives your coding agents a shared queue in GitHub or GitLab. Label an issue `halfwild`, and it hands the work to Codex CLI, Claude Code, OpenCode, or OpenClaw. You choose which files the agent can edit and which test command the fix has to pass. HalfWild links the resulting pull request or merge request back to the issue. You decide what lands.
 
-## Install and try the restart demo
+## Watch a job survive a restart
 
-On Linux with Git and Python 3.11 or later, run:
+Suppose the dispatcher stops just after an agent accepts a job. Should it start another agent when it comes back? Try the demo and watch what happens.
+
+On Linux with Git and Python 3.11 or later, run
 
 ```sh
 git clone --branch v0.1.0 --depth 1 https://github.com/michael-bowman/halfwild.git
@@ -16,38 +18,45 @@ export PATH="$HOME/.local/bin:$PATH"
 halfwild demo
 ```
 
-The demo accepts a simulated issue, kills the controller and starts a replacement. Watch for a final `PASS` reporting one run, the same worker, a verified fix and one simulated review. It uses temporary state and requires no accounts, model calls or credentials.
+The demo hands a simulated issue to a worker, kills the dispatcher, and starts it again. Look for a final `PASS`. The replacement dispatcher finds the original worker, verifies the fix, and records exactly one simulated review. The demo uses temporary state and needs no accounts, credentials, or model calls.
 
-## Verified agent and tracker combinations
+## Give it a real issue
 
-| Agent | GitHub Issues → pull request | GitLab Issues → merge request |
-|---|---|---|
-| Codex CLI | Passed | Passed |
-| Claude Code | Passed | Passed |
-| OpenCode (standalone) | Passed | Passed |
-| OpenClaw (embedded, native Claude route) | Passed | Passed |
+Start with a small fix to an existing file. Say your CLI accepts `--workers 0` and you already have a failing test for it. Give the agent the parser to edit, keep the test outside its allowed paths, and label the issue `halfwild` and `agent:claude`. Claude Code proposes a parser change. HalfWild runs the original test before opening the review.
 
-Each live case started with a failing test and finished with one linked review. An independent checkout passed the unchanged test. The tests covered the CLI versions and operating modes in the [compatibility report](docs/compatibility.md).
+<details>
+<summary>Connect your first GitHub or GitLab repository</summary>
 
-On both trackers, an OpenClaw worker completed after a controller restart during inference. When the tracker accepted a review or comment but the response was lost, HalfWild recovered the original record. In single-slot tests, blocked issues released capacity and resumed after their dependencies closed. Cancelled and failed jobs preserved their files while eligible work proceeded. If the outcome of a model call remains unknown, the operator can inspect the original run before authorizing another attempt.
+1. **Connect a repository.** With HalfWild installed, add bubblewrap and your chosen agent CLI. From the HalfWild checkout, copy the [example configuration](examples/config.toml) for a first-time setup.
 
-## Connect a private repository
+   ```sh
+   install -Dm600 examples/config.toml "$HOME/.config/halfwild/config.toml"
+   ```
 
-1. Install Git, Python 3.11+, bubblewrap and the desired agent CLI. Run `./install.sh`. Add `$HOME/.local/bin` to PATH if needed.
-2. From the checkout, run `install -Dm600 examples/config.toml "$HOME/.config/halfwild/config.toml"` to create the configuration directory and install the template. Set the tracker, repository, base branch, agent model, input globs and test command. Editable globs should cover production source; verification files should have separate paths.
-3. Set the named tracker token in the **dispatcher environment**. GitHub needs access to the selected private repo, contents, issues and pull requests. GitLab needs repository and API access to its private project. A narrowly scoped project identity is preferred. For service operation, supply a mode-0600 environment file at the path in the example unit, or integrate your own secret manager. Keep tokens out of config.toml.
-4. Prepare the agent's separate authenticated profile and runtime mounts using [the adapter guide](docs/adapters.md). Run `halfwild doctor` to test the tracker read, sandbox and CLI version.
-5. Run `halfwild serve` in a terminal, or install the sample unit with `install -Dm644 examples/halfwild.service ~/.config/systemd/user/halfwild.service`, then `systemctl --user daemon-reload && systemctl --user enable --now halfwild`. The foreground and systemd entry points share the same lock. The service deliberately lets accepted workers survive a controller restart.
-6. Add the selection label (default `halfwild`) to an open issue, optionally with `agent:codex`, `agent:claude`, `agent:opencode` or `agent:openclaw`. The agent's proposed edits must apply exactly to the checkout. After tests pass, the controller pushes a run-specific branch, creates a PR/MR targeting the configured base, and posts its link on the issue. Review and merge in the tracker.
+2. **Define the job.** In the config, set the tracker, repository, base branch, agent model, editable paths, and test command. Give the dispatcher its named tracker token through the environment. For a private GitHub repo it needs access to contents, issues, and pull requests. For a private GitLab project it needs repository and API access. Set up the agent’s authenticated profile and runtime mounts using the [adapter guide](docs/adapters.md).
 
-## Observe and recover
+3. **Start the dispatcher.** Run `halfwild doctor` to check the connection, sandbox, and CLI version, then `halfwild serve` to run in the foreground. To run the [systemd user service](examples/halfwild.service) instead, supply the mode-`0600` environment file named in the unit, then run these commands from the checkout.
 
-```sh
-halfwild status
-halfwild explain example 17
-halfwild wake
-```
+   ```sh
+   install -Dm644 examples/halfwild.service ~/.config/systemd/user/halfwild.service
+   systemctl --user daemon-reload
+   systemctl --user enable --now halfwild
+   ```
 
-Declare dependencies in the issue description with `Depends on: #12, #15`. A `halfwild:blocked` label also holds admission. When a worker reports an issue dependency, HalfWild saves its checkpoint and releases its slot. The next observation after all blockers close makes it eligible again. Close the issue or remove the selection label to cancel it. An executing worker drains while retaining its slot, original proposal and files; the controller suppresses new publication when it observes cancellation. See [the recovery contract](docs/recovery.md) for lost acknowledgments and tracker write reconciliation.
+4. **Label the issue.** Add `halfwild`. To choose the agent for this job, also add `agent:codex`, `agent:claude`, `agent:opencode`, or `agent:openclaw`. Once the patch passes verification, HalfWild pushes a branch and links the review on the issue.
 
-HalfWild is distributed under the [MIT License](LICENSE). The deterministic suite runs with `python3 -m unittest discover -s tests -v`. CI also installs a clean copy and runs its restart demo. Normal CI has no model credentials.
+</details>
+
+## When work has to wait
+
+If issue #18 depends on #12, put `Depends on: #12` in the description of #18. Even with a single worker slot, an unrelated issue can run while #18 waits. Once #12 closes, #18 becomes eligible again. You can also hold an issue with the `halfwild:blocked` label.
+
+Run `halfwild status` to see the queue. Run `halfwild explain example 17` to inspect issue #17 in the configured project named `example`. If the dispatcher can’t establish what happened to a model call, it preserves the run for inspection and waits for you to authorize another attempt. To cancel a job, remove its selection label or close the issue. See the [recovery guide](docs/recovery.md) for what happens to work already in progress.
+
+## What’s been tested
+
+All four agents completed live runs on both GitHub and GitLab. Each run started with a failing test, produced one linked review, and passed the original test in an independent checkout. OpenCode was tested standalone and OpenClaw through its embedded native Claude route. The [compatibility report](docs/compatibility.md) records the versions and operating modes.
+
+The local suite and restart demo run in CI without model credentials. To run the suite from the checkout, use `python3 -m unittest discover -s tests -v`.
+
+[MIT License](LICENSE)
