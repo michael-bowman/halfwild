@@ -1,0 +1,6 @@
+verify:
+  image: python:3.13-bookworm
+  script:
+    - python -m unittest discover -s tests -v
+    - PREFIX=/tmp/halfwild-clean ./install.sh
+    - cd /tmp && /tmp/halfwild-clean/bin/halfwild demo

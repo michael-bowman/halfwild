@@ -1,0 +1,12 @@
+[Unit]
+Description=HalfWild issue dispatcher
+After=network-online.target
+[Service]
+ExecStart=%h/.local/bin/halfwild serve
+EnvironmentFile=%h/.config/halfwild/trackers.env
+UMask=0077
+Restart=on-failure
+RestartSec=3
+KillMode=process
+[Install]
+WantedBy=default.target

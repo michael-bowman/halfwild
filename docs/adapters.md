@@ -1,0 +1,42 @@
+# Coding agent profiles
+
+All four adapters use a noninteractive CLI. The dispatcher sends selected source files, tests and the issue text as context. The agent returns anchored text edits or a dependency checkpoint. The trusted runner accepts changes only to configured existing source files. This first version targets small, independently testable fixes. It does not automatically grant write access to tests, invoke administrator tools, create new arbitrary files, or merge changes.
+
+Each agent entry accepts `model`, an argv array called `command`, a private profile directory representing its home, optional environment overrides and a table of read-only executable/dependency mounts under `/opt`. Absolute host paths in mount values are operator choices. At execution, bubblewrap supplies a fresh PID namespace, private /tmp and /proc, system binaries, a read-only source tree and a disposable copy of the selected agent profile. Network is available for provider authentication and inference. Tests get a separate writable source copy and no network, authentication profile or tracker token. CLI profiles and runtime mounts are trusted inputs; keep profiles dedicated, permission-restricted and free of unrelated service credentials, hooks and plugins.
+
+| Config key | Invocation and authentication setup |
+|---|---|
+| codex | Mount the standalone Codex runtime. Authenticate a dedicated Codex home through its CLI subscription login. Put that home's files under `.codex/` inside the profile. HalfWild uses `codex exec` with explicit model, read-only sandbox and an ephemeral thread. |
+| claude | Mount the installed Claude native binary, e.g. as `/opt/bin/claude`. Use Claude's normal subscription sign-in with a dedicated home. Supply that profile and an explicit model. Headless print mode disables built-in tools and custom integrations; structured events identify the response. |
+| opencode | Mount the OpenCode CLI. Use its standalone auth flow in a private home, or its credential export/import via a private pipe selecting only the desired OAuth identity. HalfWild invokes `run --standalone`; XDG state resolves under the disposable home. It never attaches to the default background service. |
+| openclaw | Supply a dedicated OpenClaw profile named `halfwild` inside the home and all required runtime binaries. For an npm install, mount Node and the complete OpenClaw package with dependencies. Set `command` to Node plus the mounted openclaw.mjs. HalfWild uses `--profile halfwild agent --local` with a fresh session UUID. For a supported native CLI subscription route, mount that CLI, place it on the sandbox PATH and configure the profile's model. Keep messaging channels disabled. |
+
+For example, a Claude entry can use:
+
+```toml
+[agents.claude]
+command = ["/opt/bin/claude"]
+profile = "~/.config/halfwild/profiles/claude"
+model = "claude-haiku-5-5"
+[agents.claude.mounts]
+"/opt/bin/claude" = "/absolute/path/to/your/claude-binary"
+```
+
+Use an explicit model that your account offers. Reauthenticate a profile when its login expires. Repository verification commands must be executable from the verifier's system PATH or the fixture itself. Bootstrap extra dependencies outside the verifier, or use a repository whose test suite runs with the system toolchain. No secrets, shell startup files or live sockets from an operator's regular home are mounted by default.
+
+For OpenClaw, place the profile configuration under `.openclaw-halfwild/openclaw.json` within its dedicated home. Give the embedded agent a writable bootstrap workspace under `/home/agent` (the sandbox home), e.g. `agents.defaults.workspace = "/home/agent/fixture-session"` and `agents.defaults.skipBootstrap = true`. Source context is supplied explicitly in the request. The live native-Claude route used `tools.allow = []`, `gateway.mode = "local"`, the standalone Claude binary on PATH and the verified subscription login.
+
+The built-in trackers target github.com and gitlab.com. Connection checks are read-only. A separate Bitwarden- or environment-backed operator credential can authorize tracker writes; it is never passed to a model process. This version requires repositories without symlinks or submodules for materialization, limits source context to 160 KB, and supports uniquely anchored edits to existing UTF-8 files. It does not include an AI consultant or repair campaign engine.
+
+### Standalone Codex on a new Linux user account
+
+Install the supported standalone Linux CLI release and set the sample mount's host path to the directory containing `bin/codex`. For an operator-provided standalone distribution, copy its entire runtime directory including auxiliary executables. Test the host executable with `/absolute/path/to/runtime/bin/codex --version`.
+
+Create a private profile before authenticating:
+
+```sh
+install -d -m700 "$HOME/.config/halfwild/profiles/codex/.codex"
+CODEX_HOME="$HOME/.config/halfwild/profiles/codex/.codex" /absolute/path/to/runtime/bin/codex login
+```
+
+For a noninteractive host whose operator already has an authorized Codex file-backed subscription session, provision that session's `auth.json` through a secure file mount and run `install -m600 /path/to/provisioned/auth.json "$HOME/.config/halfwild/profiles/codex/.codex/auth.json"`. Remove the temporary mount after provisioning. Keep this dedicated profile and tracker credentials outside the repository. The foreground controller reads the tracker token from the environment variable named in the project configuration.
