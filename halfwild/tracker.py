@@ -3,9 +3,12 @@
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from . import __version__
 
 
 class Failure(Exception):
@@ -13,6 +16,29 @@ class Failure(Exception):
         self.retry_after = retry_after
         self.status = status
         super().__init__(f"tracker HTTP {status}")
+
+
+def rate_limit_delay(status, headers, body, now=None):
+    """Return seconds to wait if this HTTP error is a rate limit, else None.
+
+    GitHub signals primary and secondary limits with 403 as well as 429, and
+    reports resets as epoch seconds; GitLab uses 429 with RateLimit-Reset.
+    """
+    now = time.time() if now is None else now
+    retry_after = (headers.get("Retry-After") or "").strip()
+    remaining = headers.get("X-RateLimit-Remaining") or headers.get("RateLimit-Remaining")
+    reset = headers.get("X-RateLimit-Reset") or headers.get("RateLimit-Reset")
+    limited = status == 429 or (
+        status == 403
+        and (remaining == "0" or retry_after or b"rate limit" in body.lower())
+    )
+    if not limited:
+        return None
+    if retry_after.isdigit():
+        return int(retry_after)
+    if reset and reset.strip().isdigit():
+        return max(1, int(reset) - int(now))
+    return 60
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -43,9 +69,10 @@ class Tracker:
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def call(self, path="", method="GET", data=None):
-        headers = {"User-Agent": "HalfWild/0.1", "Accept": "application/json"}
+        headers = {"User-Agent": "HalfWild/" + __version__, "Accept": "application/json"}
         if self.gh:
             headers["Authorization"] = "Bearer " + self.token
+            headers["X-GitHub-Api-Version"] = "2022-11-28"
         else:
             headers["PRIVATE-TOKEN"] = self.token
         body = None
@@ -59,8 +86,14 @@ class Tracker:
             with self.opener.open(req, timeout=25) as response:
                 raw = response.read(8 * 1024 * 1024 + 1)
         except urllib.error.HTTPError as exc:
-            delay = exc.headers.get("Retry-After", "")
-            raise Failure(exc.code, int(delay) if delay.isdigit() else 60) from None
+            try:
+                body = exc.read(4096) or b""
+            except OSError:
+                body = b""
+            delay = rate_limit_delay(exc.code, exc.headers, body)
+            if delay is not None:
+                raise Failure(429, delay) from None
+            raise Failure(exc.code, 60) from None
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError("oversize tracker response")
         return json.loads(raw) if raw else None

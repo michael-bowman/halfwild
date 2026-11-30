@@ -90,3 +90,45 @@ class TrackerTests(unittest.TestCase):
             p = {"repo": "org/repo", "tracker": "github"}
             with self.assertRaises(ValueError):
                 Engine({"projects": {"a": p, "b": p}}, root)
+
+
+class RateLimitTests(unittest.TestCase):
+    def test_github_primary_limit_403_is_a_rate_limit_until_reset(self):
+        from halfwild.tracker import rate_limit_delay
+
+        headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1090"}
+        self.assertEqual(rate_limit_delay(403, headers, b"", now=1000), 90)
+
+    def test_github_secondary_limit_uses_retry_after(self):
+        from halfwild.tracker import rate_limit_delay
+
+        body = b'{"message":"You have exceeded a secondary rate limit"}'
+        self.assertEqual(rate_limit_delay(403, {"Retry-After": "45"}, body), 45)
+        self.assertEqual(rate_limit_delay(403, {}, body), 60)
+
+    def test_gitlab_429_uses_ratelimit_reset(self):
+        from halfwild.tracker import rate_limit_delay
+
+        self.assertEqual(rate_limit_delay(429, {"RateLimit-Reset": "1030"}, b"", now=1000), 30)
+
+    def test_permission_denied_403_is_not_a_rate_limit(self):
+        from halfwild.tracker import rate_limit_delay
+
+        body = b'{"message":"Resource not accessible by integration"}'
+        self.assertIsNone(rate_limit_delay(403, {"X-RateLimit-Remaining": "4999"}, body))
+        self.assertIsNone(rate_limit_delay(404, {}, b""))
+
+    @patch.dict("os.environ", {"TEST_TOKEN": "stand-in"})
+    def test_call_maps_github_403_limit_to_failure_429(self):
+        import io
+        import urllib.error
+
+        t = Tracker(dict(tracker="github", repo="owner/fixture", token_env="TEST_TOKEN"))
+        error = urllib.error.HTTPError(
+            "https://api.github.com", 403, "rate limited",
+            {"X-RateLimit-Remaining": "0", "Retry-After": "7"}, io.BytesIO(b"{}"),
+        )
+        with patch.object(t.opener, "open", side_effect=error):
+            with self.assertRaises(Failure) as caught:
+                t.call("/issues")
+        self.assertEqual((caught.exception.status, caught.exception.retry_after), (429, 7))
