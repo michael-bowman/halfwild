@@ -88,3 +88,17 @@ print(json.dumps({'type':'result','result':'{"advice":"sample"}'}))"""
             cfg = dict(command=["python3", "-c", code], profile=str(profile), timeout=1)
             with self.assertRaisesRegex(RuntimeError, "exceeded the 1s agent timeout"):
                 run_agent("claude", cfg, "m", "fixture", work, "r", lambda: None, lambda: None)
+
+    def test_verification_keeps_a_log_and_honours_its_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            log = Path(tmp) / "verify.log"
+            code = verify(work, ["python3", "-c", "print('assertion detail'); raise SystemExit(3)"], log=log)
+            self.assertEqual(code, 3)
+            text = log.read_text()
+            self.assertIn("[exit 3]", text)
+            self.assertIn("assertion detail", text)
+            with self.assertRaisesRegex(TimeoutError, "exceeded 1s"):
+                verify(work, ["python3", "-c", "import time; time.sleep(10)"], timeout=1, log=log)
+            self.assertIn("[timed out after 1s]", log.read_text())

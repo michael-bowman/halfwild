@@ -240,8 +240,16 @@ def finish_reply(s, rid, path, data, reply):
             assert (path / "work/value.py").read_text() == "def value(): return 1\n"
             sha = "demo"
         else:
-            if verify(path / "work", p["test"]):
-                raise ValueError("independent verification failed")
+            code = verify(
+                path / "work",
+                p["test"],
+                timeout=p.get("test_timeout", 180),
+                log=path / "verify.log",
+            )
+            if code:
+                raise ValueError(
+                    f"independent verification failed (exit {code}); see verify.log"
+                )
             sha = gitops.commit(path, edits, spec["number"])
         atomic(path / "verified.json", {"commit": sha, "test": "pass"})
         s.finish(
@@ -285,6 +293,9 @@ class Engine:
                 raise ValueError(
                     "consultant_attempts_per_route must be a positive integer"
                 )
+            test_timeout = p.get("test_timeout", 180)
+            if type(test_timeout) is not int or not 1 <= test_timeout <= 3600:
+                raise ValueError("test_timeout must be between 1 and 3600 seconds")
             for option in ("enabled_profiles", "consultants", "required_checks"):
                 value = p.get(option, [])
                 if not isinstance(value, list) or not all(
@@ -535,7 +546,8 @@ class Engine:
                 path / "assignment.json",
                 dict(
                     spec=spec,
-                    project={k: p[k] for k in ("context", "editable", "test")},
+                    project={k: p[k] for k in ("context", "editable", "test")}
+                    | ({"test_timeout": p["test_timeout"]} if "test_timeout" in p else {}),
                     agent_config=routes.definition(
                         self.conf,
                         spec.get("routing", {}).get("route", spec["agent"]),
