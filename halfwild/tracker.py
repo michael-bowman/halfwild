@@ -3,9 +3,12 @@
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from . import __version__
 
 
 class Failure(Exception):
@@ -15,9 +18,52 @@ class Failure(Exception):
         super().__init__(f"tracker HTTP {status}")
 
 
+def rate_limit_delay(status, headers, body, now=None):
+    """Return seconds to wait if this HTTP error is a rate limit, else None.
+
+    GitHub signals primary and secondary limits with 403 as well as 429, and
+    reports resets as epoch seconds; GitLab uses 429 with RateLimit-Reset.
+    """
+    now = time.time() if now is None else now
+    retry_after = (headers.get("Retry-After") or "").strip()
+    remaining = headers.get("X-RateLimit-Remaining") or headers.get("RateLimit-Remaining")
+    reset = headers.get("X-RateLimit-Reset") or headers.get("RateLimit-Reset")
+    limited = status == 429 or (
+        status == 403
+        and (remaining == "0" or retry_after or b"rate limit" in body.lower())
+    )
+    if not limited:
+        return None
+    if retry_after.isdigit():
+        return int(retry_after)
+    if reset and reset.strip().isdigit():
+        return max(1, int(reset) - int(now))
+    return 60
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+DEFAULT_HOSTS = {"github": "github.com", "gitlab": "gitlab.com"}
+
+
+def host(project):
+    """Tracker web host: github.com, gitlab.com, or an operator-set self-hosted name."""
+    if project.get("tracker") not in DEFAULT_HOSTS:
+        raise ValueError("unknown tracker")
+    value = project.get("host") or DEFAULT_HOSTS[project["tracker"]]
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::\d{1,5})?", value):
+        raise ValueError("host must be a bare hostname such as gitlab.example.edu")
+    return value.lower()
+
+
+def identity(project):
+    """Stable project identity; unchanged for the default public hosts."""
+    name = project.get("tracker")
+    chosen = host(project)
+    return name if chosen == DEFAULT_HOSTS.get(name) else f"{name}@{chosen}"
 
 
 class Tracker:
@@ -32,20 +78,28 @@ class Tracker:
         ):
             raise ValueError("expected owner/repository")
         self.token = os.environ[project["token_env"]]
-        self.host = "github.com" if self.gh else "gitlab.com"
-        self.base = (
-            "https://api.github.com/repos/" + self.repo
-            if self.gh
-            else "https://gitlab.com/api/v4/projects/"
-            + urllib.parse.quote(self.repo, safe="")
-        )
+        self.host = host(project)
+        self.git_user = "x-access-token" if self.gh else "oauth2"
+        if self.gh:
+            api = (
+                "https://api.github.com"
+                if self.host == "github.com"
+                else f"https://{self.host}/api/v3"
+            )
+            self.base = api + "/repos/" + self.repo
+        else:
+            self.base = (
+                f"https://{self.host}/api/v4/projects/"
+                + urllib.parse.quote(self.repo, safe="")
+            )
         self.label = project.get("label", "halfwild")
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def call(self, path="", method="GET", data=None):
-        headers = {"User-Agent": "HalfWild/0.1", "Accept": "application/json"}
+        headers = {"User-Agent": "HalfWild/" + __version__, "Accept": "application/json"}
         if self.gh:
             headers["Authorization"] = "Bearer " + self.token
+            headers["X-GitHub-Api-Version"] = "2022-11-28"
         else:
             headers["PRIVATE-TOKEN"] = self.token
         body = None
@@ -59,8 +113,14 @@ class Tracker:
             with self.opener.open(req, timeout=25) as response:
                 raw = response.read(8 * 1024 * 1024 + 1)
         except urllib.error.HTTPError as exc:
-            delay = exc.headers.get("Retry-After", "")
-            raise Failure(exc.code, int(delay) if delay.isdigit() else 60) from None
+            try:
+                body = exc.read(4096) or b""
+            except OSError:
+                body = b""
+            delay = rate_limit_delay(exc.code, exc.headers, body)
+            if delay is not None:
+                raise Failure(429, delay) from None
+            raise Failure(exc.code, 60) from None
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError("oversize tracker response")
         return json.loads(raw) if raw else None
@@ -117,22 +177,28 @@ class Tracker:
             elif r["source_project_id"] == r["target_project_id"]:
                 return r["web_url"]
 
-    def create_pr(self, branch, base, issue):
-        title = f"Fix #{issue}"
+    def create_pr(self, branch, base, issue, title=""):
+        from .gitops import subject
+
+        body = (
+            f"Closes #{issue}\n\n"
+            "Proposed by a HalfWild coding agent and independently verified with the "
+            "project's test command before publication."
+        )
         if self.gh:
             return self.call(
                 "/pulls",
                 "POST",
-                dict(title=title, head=branch, base=base, body=f"Closes #{issue}"),
+                dict(title=subject(issue, title), head=branch, base=base, body=body),
             )["html_url"]
         return self.call(
             "/merge_requests",
             "POST",
             dict(
-                title=title,
+                title=subject(issue, title),
                 source_branch=branch,
                 target_branch=base,
-                description=f"Closes #{issue}",
+                description=body,
             ),
         )["web_url"]
 

@@ -13,6 +13,10 @@ A job that reaches `review` has a passing fix and tracker link. The issue remain
 
 Closing a selected issue or removing its selection label cancels it. A recognized cancellation during execution shows as `draining` until the current worker records its result. HalfWild preserves partial files, any saved reply and the verified commit under `runs/RUN/`. A finished cancellation shows as `cancelled`. An unknown worker outcome after cancellation shows as `cancelled-uncertain` and retains ownership until reconciled. The controller checks tracker selection again before publication. A remote write already in flight may have taken effect; inspect its original branch, review and note. Reopening a drained, cancelled job does not automatically replay its model turn.
 
+Independent verification runs the project's `test` command on a disposable copy with no network. It times out after `test_timeout` seconds (default 180, per project). The last 64 KB of its output is kept in `runs/RUN/verify.log`, so a rejected fix can be diagnosed without rerunning the agent.
+
+Set `max_attempts` (1 to 5, default 1) on a project to retry a completed turn that the dispatcher rejected: edits outside the contract, a reply with no usable action, or a fix that failed or timed out in independent verification. The issue returns to the queue, and the next attempt receives the rejection reason and the tail of the test output in its checkpoint. Uncertain or failed launches are never retried automatically.
+
 A missing private profile or another definite failure before CLI launch marks that run failed and frees capacity. A possibly accepted model call remains uncertain. An unreadable or missing dependency blocks its dependent issue. Retry delays for an individual publication are per run; explicit tracker rate limits apply to the project.
 
 ## Routing and consultation

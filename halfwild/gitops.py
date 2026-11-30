@@ -1,6 +1,7 @@
 """Operator-owned checkouts. No tracker secrets enter the verifier or agent sandbox."""
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,7 +33,7 @@ def git(repo, *args, tracker=None):
     if tracker:
         import shlex
 
-        env.update(HW_HOST=tracker.host, HW_TOKEN=tracker.token)
+        env.update(HW_HOST=tracker.host, HW_USER=tracker.git_user, HW_TOKEN=tracker.token)
         helper = (
             "!"
             + shlex.quote(sys.executable)
@@ -46,8 +47,28 @@ def git(repo, *args, tracker=None):
         cmd += ["-C", str(repo)]
     p = subprocess.run([*cmd, *args], env=env, capture_output=True, timeout=120)
     if p.returncode:
-        raise RuntimeError("git " + args[0] + " failed")
+        raise RuntimeError("git " + args[0] + " failed" + diagnostic(p.stderr))
     return p.stdout.decode().strip()
+
+
+def diagnostic(stderr):
+    """Last meaningful stderr line, with any URL credentials removed."""
+    lines = [
+        line.strip()
+        for line in stderr.decode(errors="replace").splitlines()
+        if line.strip() and not line.startswith("hint:")
+    ]
+    if not lines:
+        return ""
+    line = re.sub(r"(://)[^/@\s]+@", r"\1***@", lines[-1])
+    return ": " + line[:200]
+
+
+def subject(issue, title):
+    """One-line summary for commits and reviews, e.g. 'Fix #17: Handle empty input'."""
+    title = " ".join(str(title or "").split())
+    text = f"Fix #{issue}" + (f": {title}" if title else "")
+    return text if len(text) <= 100 else text[:97].rstrip() + "..."
 
 
 def checkout(run, tracker, base):
@@ -80,12 +101,12 @@ def materialize(repo, work):
         shutil.copy2(source, dest)
 
 
-def commit(run, edits, issue):
+def commit(run, edits, issue, title=""):
     repo = run / "checkout"
     for path in edits:
         shutil.copyfile(run / "work" / path, repo / path)
     git(repo, "add", "--", *edits)
-    git(repo, "commit", "-m", f"Fix issue #{issue}")
+    git(repo, "commit", "-m", subject(issue, title))
     return git(repo, "rev-parse", "HEAD")
 
 
@@ -95,8 +116,5 @@ if __name__ == "__main__" and sys.argv[1:] == ["credential", "get"]:
         fields.get("host") == os.environ["HW_HOST"]
         and fields.get("protocol") == "https"
     ):
-        print(
-            "username="
-            + ("x-access-token" if os.environ["HW_HOST"] == "github.com" else "oauth2")
-        )
+        print("username=" + os.environ.get("HW_USER", "oauth2"))
         print("password=" + os.environ["HW_TOKEN"])

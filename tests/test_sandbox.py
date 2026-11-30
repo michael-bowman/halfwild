@@ -74,3 +74,31 @@ print(json.dumps({'type':'result','result':'{"advice":"sample"}'}))"""
                 )
                 self.assertEqual(reply, {"advice": "sample"})
                 self.assertEqual(marker.read_text(), expected)
+
+    def test_agent_timeout_is_reported_as_a_timeout(self):
+        from halfwild.agents import run_agent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "runs" / "fixture" / "work"
+            work.mkdir(parents=True)
+            profile = root / "test-profile"
+            profile.mkdir()
+            code = "import json,time; print(json.dumps({'type':'system'}), flush=True); time.sleep(30)"
+            cfg = dict(command=["python3", "-c", code], profile=str(profile), timeout=1)
+            with self.assertRaisesRegex(RuntimeError, "exceeded the 1s agent timeout"):
+                run_agent("claude", cfg, "m", "fixture", work, "r", lambda: None, lambda: None)
+
+    def test_verification_keeps_a_log_and_honours_its_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            work.mkdir()
+            log = Path(tmp) / "verify.log"
+            code = verify(work, ["python3", "-c", "print('assertion detail'); raise SystemExit(3)"], log=log)
+            self.assertEqual(code, 3)
+            text = log.read_text()
+            self.assertIn("[exit 3]", text)
+            self.assertIn("assertion detail", text)
+            with self.assertRaisesRegex(TimeoutError, "exceeded 1s"):
+                verify(work, ["python3", "-c", "import time; time.sleep(10)"], timeout=1, log=log)
+            self.assertIn("[timed out after 1s]", log.read_text())

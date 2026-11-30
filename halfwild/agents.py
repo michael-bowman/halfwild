@@ -26,7 +26,10 @@ def files(work, patterns):
             continue
         if f.stat().st_size > 128000:
             raise ValueError("configured source file exceeds input budget")
-        found[rel] = f.read_text()
+        try:
+            found[rel] = f.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(f"configured source file is not UTF-8: {rel}") from None
     if sum(len(x.encode()) for x in found.values()) > 160000:
         raise ValueError("narrow context globs for this repository")
     return found
@@ -36,14 +39,42 @@ class InvalidReply(ValueError):
     """A completed model response could not be used as structured output."""
 
 
+REPLY_KEYS = ("edits", "depends_on", "consult", "advice")
+
+
 def parse_reply(text):
+    """Return the agent's JSON object, tolerating fences or surrounding prose.
+
+    Models sometimes wrap the requested object in a sentence or a code fence.
+    Rather than discard a completed (and possibly paid) turn, accept exactly one
+    top-level object that carries a recognized reply key.
+    """
     text = text.strip()
     if text.startswith("```") and text.endswith("```"):
         text = text.split("\n", 1)[1].rsplit("```", 1)[0]
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        raise InvalidReply("completed response contained invalid JSON") from None
+        pass
+    decoder = json.JSONDecoder()
+    candidates = []
+    position = text.find("{")
+    while position != -1:
+        try:
+            value, end = decoder.raw_decode(text, position)
+        except json.JSONDecodeError:
+            position = text.find("{", position + 1)
+            continue
+        if isinstance(value, dict) and any(k in value for k in REPLY_KEYS):
+            candidates.append(value)
+        position = text.find("{", end)
+    if len(candidates) == 1:
+        return candidates[0]
+    raise InvalidReply(
+        "completed response contained invalid JSON"
+        if not candidates
+        else "completed response contained several candidate replies"
+    )
 
 
 def apply(work, patterns, edits):
@@ -52,6 +83,10 @@ def apply(work, patterns, edits):
         raise ValueError("expected 1 to 32 edits")
     changed = {}
     for e in edits:
+        if not isinstance(e, dict) or not all(
+            isinstance(e.get(k), str) for k in ("path", "before", "after")
+        ):
+            raise ValueError("each edit needs string path, before and after")
         p = e["path"]
         before = e["before"]
         after = e["after"]
@@ -62,7 +97,7 @@ def apply(work, patterns, edits):
             raise ValueError("edit anchor must be unique")
         changed[p] = old.replace(before, after, 1)
     for p, v in changed.items():
-        (work / p).write_text(v)
+        (work / p).write_text(v, encoding="utf-8")
     return sorted(changed)
 
 
@@ -139,7 +174,44 @@ def invocation(kind, cfg, model, rid):
             "--message-file",
             "/home/agent/request.txt",
         ]
+    if kind == "antigravity":
+        # Antigravity CLI reads the prompt from stdin with "-p -". Slash-command and
+        # skill expansion stay off so issue text cannot trigger local workflows.
+        return exe + [
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--model",
+            model,
+            "-p",
+            "-",
+        ]
     raise ValueError("unsupported agent")
+
+
+# Adapters that receive the request on stdin rather than as an attached file.
+STDIN_ADAPTERS = ("codex", "claude", "antigravity")
+
+# Environment each adapter needs inside the sandbox; operator `env` overrides it.
+ADAPTER_ENV = {
+    # The CLI binary is mounted read-only, and the sandbox has no keyring.
+    "antigravity": {
+        "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+    },
+}
+
+# Native events that prove the CLI accepted the request.
+ACK_EVENTS = {
+    "type": ("thread.started", "turn.started", "system", "step_start", "text"),
+    "event": ("init", "step_update"),
+}
+
+
+def acknowledged(event):
+    return isinstance(event, dict) and any(
+        event.get(field) in values for field, values in ACK_EVENTS.items()
+    )
 
 
 def decode(kind, lines):
@@ -149,23 +221,53 @@ def decode(kind, lines):
             events.append(json.loads(line))
         except ValueError:
             pass
+    events = [e for e in events if isinstance(e, dict)]
+    found = None
     if kind == "codex":
-        return next(
-            e["item"]["text"]
-            for e in reversed(events)
-            if e.get("item", {}).get("type") == "agent_message"
+        found = next(
+            (
+                e["item"]["text"]
+                for e in reversed(events)
+                if (e.get("item") or {}).get("type") == "agent_message"
+            ),
+            None,
         )
-    if kind == "claude":
-        return next(
-            e["result"]
-            for e in reversed(events)
-            if e.get("type") == "result" and not e.get("is_error")
+    elif kind == "claude":
+        found = next(
+            (
+                e["result"]
+                for e in reversed(events)
+                if e.get("type") == "result" and not e.get("is_error")
+            ),
+            None,
         )
-    if kind == "opencode":
-        return "".join(e["part"]["text"] for e in events if e.get("type") == "text")
-    d = json.loads("".join(lines))
-    d = d.get("result", d)
-    return "\n".join(x["text"] for x in d["payloads"] if x.get("text"))
+    elif kind == "opencode":
+        texts = [e["part"]["text"] for e in events if e.get("type") == "text"]
+        found = "".join(texts) if texts else None
+    elif kind == "antigravity":
+        found = next(
+            (
+                e["result"].get("response")
+                for e in reversed(events)
+                if e.get("event") == "result"
+                and isinstance(e.get("result"), dict)
+                and e["result"].get("status") != "ERROR"
+            ),
+            None,
+        )
+    elif kind == "openclaw":
+        try:
+            d = json.loads("".join(lines))
+            d = d.get("result", d)
+            texts = [x["text"] for x in d["payloads"] if x.get("text")]
+            found = "\n".join(texts) if texts else None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            found = None
+    else:
+        raise ValueError("unsupported agent")
+    if not isinstance(found, str) or not found.strip():
+        raise InvalidReply("completed session returned no final response")
+    return found
 
 
 def route_error(lines):
@@ -201,6 +303,12 @@ def route_error(lines):
             useful = True
         if kind == "assistant" and event.get("error"):
             terminal.append(event["error"])
+        if event.get("event") == "result" and isinstance(event.get("result"), dict):
+            outcome = event["result"]
+            if outcome.get("status") == "ERROR" or outcome.get("error"):
+                terminal.append(outcome.get("error") or outcome.get("status"))
+            elif outcome.get("response"):
+                useful = True
         if kind in ("error", "turn.failed") or (
             kind == "result" and event.get("is_error")
         ):
@@ -227,6 +335,19 @@ def route_error(lines):
     ):
         raise Rejected(
             "authentication rejected; refresh the selected profile",
+            None,
+            account_limit=True,
+        )
+    if any(
+        x in message
+        for x in (
+            "user location is not supported",
+            "location is not eligible",
+            "location_not_eligible",
+        )
+    ):
+        raise Rejected(
+            "provider rejected the account location; resolve with the provider",
             None,
             account_limit=True,
         )
@@ -353,8 +474,8 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
         )
         if claude_dir:
             (home / ".claude").mkdir(mode=0o700)
-        (home / "request.txt").write_text(request)
-        env = cfg.get("env", {})
+        (home / "request.txt").write_text(request, encoding="utf-8")
+        env = {**ADAPTER_ENV.get(kind, {}), **cfg.get("env", {})}
         args = command(
             work,
             invocation(kind, cfg, model, rid),
@@ -364,17 +485,22 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
             claude_dir=claude_dir,
         )
         with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
-            inp.write(request.encode() if kind in ("codex", "claude") else b"")
+            inp.write(request.encode() if kind in STDIN_ADAPTERS else b"")
             inp.seek(0)
             before_launch()
             with subprocess.Popen(
                 args, stdin=inp, stdout=subprocess.PIPE, stderr=err, text=True
             ) as proc:
                 # The service's supervisor observes receipts while this CLI is running.
-                timeout = threading.Timer(
-                    cfg.get("timeout", 300),
-                    lambda: proc.kill() if proc.poll() is None else None,
-                )
+                limit = cfg.get("timeout", 300)
+                expired = threading.Event()
+
+                def expire():
+                    if proc.poll() is None:
+                        expired.set()
+                        proc.kill()
+
+                timeout = threading.Timer(limit, expire)
                 timeout.daemon = True
                 timeout.start()
                 lines = []
@@ -391,17 +517,13 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
                             event = json.loads(line)
                         except ValueError:
                             continue
-                        if isinstance(event, dict) and event.get("type") in (
-                            "thread.started",
-                            "turn.started",
-                            "system",
-                            "step_start",
-                            "text",
-                        ):
+                        if acknowledged(event):
                             ack()
                             accepted = True
                 code = proc.wait()
                 timeout.cancel()
+            if expired.is_set():
+                raise RuntimeError(f"{kind} exceeded the {limit}s agent timeout")
             route_error(lines)
             if code:
                 err.seek(0)

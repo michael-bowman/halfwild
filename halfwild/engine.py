@@ -9,7 +9,7 @@ from pathlib import Path
 from . import agents, gitops, routes
 from .sandbox import verify
 from .state import State, dependencies
-from .tracker import Failure, Tracker
+from .tracker import Failure, Tracker, identity
 
 
 def atomic(path, obj):
@@ -117,9 +117,8 @@ def worker(root, rid):
                 before_launch,
             )
         atomic(path / "reply.json", reply)
-    except agents.InvalidReply:
-        status = "advice_missing" if spec.get("role") == "consultant" else "failed"
-        s.finish(rid, status, {"reason": "completed response contained invalid JSON"})
+    except agents.InvalidReply as exc:
+        retry_or_fail(s, rid, data, str(exc))
         return
     except routes.Rejected as exc:
         s.finish(
@@ -148,6 +147,42 @@ def worker(root, rid):
         )
         return
     finish_reply(s, rid, path, data, reply)
+
+
+class Unverified(ValueError):
+    """The proposed change was applied but failed the project's own tests."""
+
+
+def retry_or_fail(s, rid, data, reason, log=None):
+    """Requeue a definitively rejected worker turn if the project allows retries.
+
+    Only completed turns with unusable output reach here, never uncertain ones,
+    so a retry cannot duplicate an accepted change. The next attempt sees why
+    the previous one was rejected through its checkpoint.
+    """
+    spec = data["spec"]
+    limit = data.get("project", {}).get("max_attempts", 1)
+    if spec.get("role") != "consultant" and limit > 1:
+        prior = s.db.execute(
+            """select count(*) from runs r join runs me on me.id=?
+               where r.project=me.project and r.issue=me.issue
+               and r.role='worker' and r.state='retry'""",
+            (rid,),
+        ).fetchone()[0]
+        if prior + 1 < limit:
+            note = f"Attempt {prior + 1} of {limit} was rejected by the dispatcher: {reason}"
+            if log is not None and log.exists():
+                note += "\nTest output (tail):\n" + log.read_text(errors="replace")[-2000:]
+            s.finish(
+                rid,
+                "retry",
+                {
+                    "reason": f"retrying after attempt {prior + 1}: {reason}"[:200],
+                    "checkpoint": note[:4000],
+                },
+            )
+            return
+    s.finish(rid, "advice_missing" if spec.get("role") == "consultant" else "failed", {"reason": reason})
 
 
 def finish_reply(s, rid, path, data, reply):
@@ -234,21 +269,37 @@ def finish_reply(s, rid, path, data, reply):
             ),
         )
         return
+    if "edits" not in reply:
+        retry_or_fail(s, rid, data, "reply had no edits, dependency or consultation")
+        return
     try:
         edits = agents.apply(path / "work", p["editable"], reply["edits"])
         if data.get("demo"):
             assert (path / "work/value.py").read_text() == "def value(): return 1\n"
             sha = "demo"
         else:
-            if verify(path / "work", p["test"]):
-                raise ValueError("independent verification failed")
-            sha = gitops.commit(path, edits, spec["number"])
+            code = verify(
+                path / "work",
+                p["test"],
+                timeout=p.get("test_timeout", 180),
+                log=path / "verify.log",
+            )
+            if code:
+                raise Unverified(
+                    f"independent verification failed (exit {code}); see verify.log"
+                )
+            sha = gitops.commit(path, edits, spec["number"], spec.get("title", ""))
         atomic(path / "verified.json", {"commit": sha, "test": "pass"})
         s.finish(
             rid,
             "ready",
             {"commit": sha, "checkpoint": "Verified fix awaiting publication"},
         )
+    except (Unverified, TimeoutError) as exc:
+        retry_or_fail(s, rid, data, str(exc)[:160], path / "verify.log")
+    except ValueError as exc:
+        # Edit contract violations: the completed turn proposed unusable edits.
+        retry_or_fail(s, rid, data, "proposed edits rejected: " + str(exc)[:120])
     except Exception as exc:
         s.finish(rid, "failed", {"reason": type(exc).__name__ + ": " + str(exc)[:120]})
 
@@ -257,11 +308,12 @@ class Engine:
     def __init__(self, conf, root):
         self.state = State(root)
         self.root = self.state.root
+        self.discovery_errors = {}
         self.configure(conf)
 
     def configure(self, conf):
         projects = [
-            (p.get("tracker"), p.get("repo", "").casefold())
+            (identity(p) if p.get("tracker") else None, p.get("repo", "").casefold())
             for p in conf.get("projects", {}).values()
         ]
         if len(projects) != len(set(projects)):
@@ -285,6 +337,12 @@ class Engine:
                 raise ValueError(
                     "consultant_attempts_per_route must be a positive integer"
                 )
+            attempts = p.get("max_attempts", 1)
+            if type(attempts) is not int or not 1 <= attempts <= 5:
+                raise ValueError("max_attempts must be between 1 and 5")
+            test_timeout = p.get("test_timeout", 180)
+            if type(test_timeout) is not int or not 1 <= test_timeout <= 3600:
+                raise ValueError("test_timeout must be between 1 and 3600 seconds")
             for option in ("enabled_profiles", "consultants", "required_checks"):
                 value = p.get(option, [])
                 if not isinstance(value, list) or not all(
@@ -298,19 +356,18 @@ class Engine:
                 if not (p.get("tracker") and p.get("repo")):
                     continue
                 repo = p["repo"].casefold()
+                tracker = identity(p)
                 found = db.execute(
                     "select name,tracker,repo from project_identity where name=? or (tracker=? and repo=?)",
-                    (name, p["tracker"], repo),
+                    (name, tracker, repo),
                 ).fetchall()
-                if found and any(
-                    tuple(row) != (name, p["tracker"], repo) for row in found
-                ):
+                if found and any(tuple(row) != (name, tracker, repo) for row in found):
                     raise ValueError(
                         "project identity changed; use a separate name and state for another repository"
                     )
                 db.execute(
                     "insert or ignore into project_identity values(?,?,?)",
-                    (name, p["tracker"], repo),
+                    (name, tracker, repo),
                 )
             db.commit()
         except BaseException:
@@ -479,7 +536,16 @@ class Engine:
                 if isinstance(exc, Failure) and exc.status == 429:
                     self.defer(name, max(exc.retry_after, 5))
                 allowed = {k for k in allowed if k[0] != name}
-                self.state.event(None, name + " discovery: " + str(exc)[:120])
+                detail = (str(exc) or type(exc).__name__)[:120]
+                if isinstance(exc, KeyError):
+                    detail = "missing setting or environment variable " + detail
+                # Record a persistent error once, not on every tick.
+                if self.discovery_errors.get(name) != detail:
+                    self.state.event(None, name + " discovery: " + detail)
+                    self.discovery_errors[name] = detail
+            else:
+                if self.discovery_errors.pop(name, None):
+                    self.state.event(None, name + " discovery recovered")
         return allowed
 
     def spawn(self, rid):
@@ -535,7 +601,8 @@ class Engine:
                 path / "assignment.json",
                 dict(
                     spec=spec,
-                    project={k: p[k] for k in ("context", "editable", "test")},
+                    project={k: p[k] for k in ("context", "editable", "test")}
+                    | {k: p[k] for k in ("test_timeout", "max_attempts") if k in p},
                     agent_config=routes.definition(
                         self.conf,
                         spec.get("routing", {}).get("route", spec["agent"]),
@@ -626,7 +693,9 @@ class Engine:
                 rid,
                 "review",
                 lambda: t.pr(branch, base),
-                lambda: t.create_pr(branch, base, j["issue"]),
+                lambda: t.create_pr(
+                    branch, base, j["issue"], json.loads(j["spec"]).get("title", "")
+                ),
             )
             marker = "<!-- halfwild:" + rid + " -->"
             self.effect(

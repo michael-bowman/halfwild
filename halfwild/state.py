@@ -208,6 +208,7 @@ class State:
             "consult": "waiting",
             "advised": "waiting",
             "advice_missing": "waiting",
+            "retry": "queued",
         }
         self.db.execute("BEGIN IMMEDIATE")
         try:

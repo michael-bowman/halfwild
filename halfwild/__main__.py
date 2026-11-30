@@ -27,6 +27,7 @@ def serve(cfg, root, once=False, config_path=None):
         endpoint.unlink(missing_ok=True)
         stop = False
         config_error = None
+        tick_error = None
 
         def halt(*_):
             nonlocal stop
@@ -56,7 +57,18 @@ def serve(cfg, root, once=False, config_path=None):
                             print(message, file=sys.stderr, flush=True)
                         config_error = message
                     if not config_error:
-                        engine.tick()
+                        try:
+                            engine.tick()
+                            tick_error = None
+                        except Exception as exc:
+                            # State is durable; log and retry on the next tick.
+                            if once:
+                                raise
+                            message = f"tick failed: {type(exc).__name__}: {str(exc)[:160]}"
+                            if tick_error != message:
+                                engine.state.event(None, message)
+                                print(message, file=sys.stderr, flush=True)
+                            tick_error = message
                     if once:
                         break
                     try:
@@ -123,6 +135,88 @@ def demo():
             proc.wait(timeout=10)
 
 
+def table(rows):
+    """Compact status view: one line per tracked issue."""
+    if not rows:
+        return "No tracked issues."
+    columns = [("PROJECT", "project"), ("ISSUE", "issue"), ("PHASE", "phase"),
+               ("ROUTE", "route"), ("MODEL", "model"), ("REASON", "reason")]
+    def value(row, key):
+        found = row.get(key) or {
+            "route": row.get("agent") or row.get("planned_agent"),
+            "model": row.get("planned_model"),
+        }.get(key)
+        return "" if found is None else str(found)
+
+    cells = [[value(r, key) for _, key in columns] for r in rows]
+    for line in cells:
+        line[-1] = " ".join(line[-1].split())[:70]
+    widths = [max(len(h), *(len(c[i]) for c in cells)) for i, (h, _) in enumerate(columns)]
+    render = lambda values: "  ".join(v.ljust(w) for v, w in zip(values, widths)).rstrip()
+    return "\n".join([render([h for h, _ in columns])] + [render(c) for c in cells])
+
+
+def doctor(cfg):
+    """Check host tools, tracker access and every configured agent; report all results."""
+    from .routes import definition
+    from .sandbox import command
+
+    failures = 0
+
+    def report(ok, label, detail=""):
+        nonlocal failures
+        failures += not ok
+        print(("ok    " if ok else "FAIL  ") + label + (": " + detail if detail else ""))
+
+    for tool in ("git", "bwrap"):
+        report(bool(shutil.which(tool)), tool, shutil.which(tool) or "not on PATH")
+    for name, project in cfg.get("projects", {}).items():
+        try:
+            info = Tracker(project).call()
+            report(True, "project " + name, info.get("path_with_namespace", info.get("full_name", "")))
+        except KeyError as exc:
+            report(False, "project " + name, f"missing setting or environment variable {exc}")
+        except Exception as exc:
+            report(False, "project " + name, str(exc)[:160] or type(exc).__name__)
+    if not shutil.which("bwrap"):
+        print("Install bubblewrap to check agent CLIs.")
+        return 1
+    configured = [(name, name, agent) for name, agent in cfg.get("agents", {}).items() if "profile" in agent]
+    for name in cfg.get("profiles", {}):
+        try:
+            route, runtime = definition(cfg, name)
+            configured.append((name, route["agent"], runtime))
+        except Exception as exc:
+            report(False, "profile " + name, f"invalid configuration: {exc}")
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            subprocess.run(command(Path(d), ["/usr/bin/true"]), check=True, timeout=30)
+            report(True, "sandbox", "bubblewrap namespaces available")
+        except Exception as exc:
+            report(False, "sandbox", "bubblewrap could not start: " + type(exc).__name__)
+            return 1
+        for name, adapter, a in configured:
+            profile = Path(a["profile"]).expanduser()
+            if not profile.is_dir():
+                report(False, f"agent {name} ({adapter})", f"missing private profile {profile}")
+                continue
+            try:
+                with tempfile.TemporaryDirectory() as h:
+                    argv = command(
+                        Path(d),
+                        a.get("command", [adapter]) + ["--version"],
+                        home=Path(h),
+                        mounts=a.get("mounts", {}).items(),
+                        env=a.get("env", {}),
+                    )
+                    version = subprocess.check_output(argv, timeout=60, text=True, stderr=subprocess.STDOUT)
+                report(True, f"agent {name} ({adapter})", version.strip().splitlines()[-1][:120] if version.strip() else "")
+            except Exception as exc:
+                report(False, f"agent {name} ({adapter})", f"CLI did not start: {type(exc).__name__}")
+    print(f"{failures} problem(s) found." if failures else "All checks passed.")
+    return 1 if failures else 0
+
+
 def main():
     os.umask(0o077)
     p = argparse.ArgumentParser(prog="halfwild")
@@ -131,8 +225,10 @@ def main():
         "--config", type=Path, default=Path.home() / ".config/halfwild/config.toml"
     )
     sub = p.add_subparsers(dest="action", required=True)
-    for x in ["serve", "tick", "status", "doctor", "demo", "wake"]:
+    for x in ["serve", "tick", "doctor", "demo", "wake"]:
         sub.add_parser(x)
+    a = sub.add_parser("status")
+    a.add_argument("--table", action="store_true", help="print a human-readable table")
     a = sub.add_parser("worker", help=argparse.SUPPRESS)
     a.add_argument("run")
     a = sub.add_parser("explain")
@@ -176,7 +272,8 @@ def main():
         q = """select j.project,j.issue,j.phase,j.reason,j.run,j.checkpoint,
                r.agent,r.model,r.role,json_extract(a.route,'$.route') as route,
                json_extract(a.route,'$.primary') as requested_route,json_extract(a.route,'$.auth') as authentication_profile,
-               r.state as execution_state,r.pid as original_worker_pid
+               r.state as execution_state,r.pid as original_worker_pid,
+               json_extract(j.spec,'$.agent') as planned_agent,json_extract(j.spec,'$.model') as planned_model
                from jobs j left join runs r on r.id=j.run left join assignments a on a.run=r.id"""
         rows = s.db.execute(
             q
@@ -187,7 +284,10 @@ def main():
             ),
             (args.project, args.issue) if args.action == "explain" else (),
         ).fetchall()
-        print(json.dumps([dict(x) for x in rows], indent=2))
+        if args.action == "status" and args.table:
+            print(table([dict(x) for x in rows]))
+        else:
+            print(json.dumps([dict(x) for x in rows], indent=2))
         if args.action == "explain" and rows:
             job = rows[0]
             if job["phase"] in ("failed", "uncertain", "cancelled-uncertain"):
@@ -280,48 +380,9 @@ def main():
         print("Released", count, "route hold(s).")
         return
     if args.action == "doctor":
-        from .sandbox import command
-        from .routes import definition
-
-        if not shutil.which("git") or not shutil.which("bwrap"):
-            raise RuntimeError("git and bubblewrap required")
-        for name, project in cfg["projects"].items():
-            t = Tracker(project)
-            info = t.call()
-            print(
-                name,
-                "connected",
-                info.get("path_with_namespace", info.get("full_name")),
-            )
-        with tempfile.TemporaryDirectory() as d:
-            subprocess.run(command(Path(d), ["/usr/bin/true"]), check=True)
-            configured = [
-                (name, name, agent)
-                for name, agent in cfg["agents"].items()
-                if "profile" in agent
-            ]
-            for name in cfg.get("profiles", {}):
-                route, runtime = definition(cfg, name)
-                configured.append((name, route["agent"], runtime))
-            for name, adapter, a in configured:
-                profile = Path(a["profile"]).expanduser()
-                if not profile.is_dir():
-                    raise ValueError(name + " missing private profile")
-                with tempfile.TemporaryDirectory() as h:
-                    argv = command(
-                        Path(d),
-                        a.get("command", [adapter]) + ["--version"],
-                        home=Path(h),
-                        mounts=a.get("mounts", {}).items(),
-                        env=a.get("env", {}),
-                    )
-                    print(
-                        name,
-                        subprocess.check_output(argv, timeout=60, text=True).strip(),
-                    )
-        return
+        return doctor(cfg)
     serve(cfg, root, args.action == "tick", args.config)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
