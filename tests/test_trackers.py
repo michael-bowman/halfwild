@@ -152,3 +152,49 @@ class GitMessages(unittest.TestCase):
         self.assertNotIn("secret", text)
         self.assertIn("unable to access", text)
         self.assertEqual(diagnostic(b""), "")
+
+
+class SelfHostedTests(unittest.TestCase):
+    @patch.dict("os.environ", {"TEST_TOKEN": "stand-in"})
+    def test_api_bases_for_public_and_self_hosted_trackers(self):
+        def base(**kw):
+            return Tracker(dict(repo="team/app", token_env="TEST_TOKEN", **kw)).base
+
+        self.assertEqual(base(tracker="github"), "https://api.github.com/repos/team/app")
+        self.assertEqual(base(tracker="github", host="github.example.com"), "https://github.example.com/api/v3/repos/team/app")
+        self.assertEqual(base(tracker="gitlab"), "https://gitlab.com/api/v4/projects/team%2Fapp")
+        self.assertEqual(base(tracker="gitlab", host="gitlab.example.edu:8443"), "https://gitlab.example.edu:8443/api/v4/projects/team%2Fapp")
+
+    @patch.dict("os.environ", {"TEST_TOKEN": "stand-in"})
+    def test_review_urls_and_git_user_follow_the_host(self):
+        t = Tracker(dict(tracker="gitlab", host="git.example.edu", repo="team/app", token_env="TEST_TOKEN"))
+        self.assertEqual(t.git_user, "oauth2")
+        with patch.object(t, "call", return_value={}):
+            path, _ = t.review("https://git.example.edu/team/app/-/merge_requests/4")
+        self.assertEqual(path, "/merge_requests/4")
+        with self.assertRaises(ValueError):
+            t.review("https://gitlab.com/team/app/-/merge_requests/4")
+
+    def test_hosts_are_validated_and_default_identity_is_unchanged(self):
+        from halfwild.tracker import identity
+
+        for bad in ("https://gitlab.example.edu", "gitlab.example.edu/path", "user@host", ""):
+            if bad:
+                with self.subTest(host=bad), self.assertRaises(ValueError):
+                    identity(dict(tracker="gitlab", host=bad))
+        self.assertEqual(identity(dict(tracker="gitlab")), "gitlab")
+        self.assertEqual(identity(dict(tracker="github", host="github.com")), "github")
+        self.assertEqual(identity(dict(tracker="gitlab", host="Git.Example.edu")), "gitlab@git.example.edu")
+        with self.assertRaises(ValueError):
+            identity(dict(tracker="bitbucket"))
+
+    def test_same_repository_name_on_two_hosts_is_two_projects(self):
+        conf = dict(projects=dict(
+            public=dict(tracker="gitlab", repo="team/app"),
+            campus=dict(tracker="gitlab", host="git.example.edu", repo="team/app"),
+        ))
+        with TemporaryDirectory() as tmp:
+            Engine(conf, tmp)
+            conf["projects"]["campus"]["host"] = "gitlab.com"
+            with self.assertRaises(ValueError):
+                Engine(conf, tmp)

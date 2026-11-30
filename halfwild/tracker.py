@@ -46,6 +46,26 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+DEFAULT_HOSTS = {"github": "github.com", "gitlab": "gitlab.com"}
+
+
+def host(project):
+    """Tracker web host: github.com, gitlab.com, or an operator-set self-hosted name."""
+    if project.get("tracker") not in DEFAULT_HOSTS:
+        raise ValueError("unknown tracker")
+    value = project.get("host") or DEFAULT_HOSTS[project["tracker"]]
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::\d{1,5})?", value):
+        raise ValueError("host must be a bare hostname such as gitlab.example.edu")
+    return value.lower()
+
+
+def identity(project):
+    """Stable project identity; unchanged for the default public hosts."""
+    name = project.get("tracker")
+    chosen = host(project)
+    return name if chosen == DEFAULT_HOSTS.get(name) else f"{name}@{chosen}"
+
+
 class Tracker:
     def __init__(self, project):
         self.kind = project["tracker"]
@@ -58,13 +78,20 @@ class Tracker:
         ):
             raise ValueError("expected owner/repository")
         self.token = os.environ[project["token_env"]]
-        self.host = "github.com" if self.gh else "gitlab.com"
-        self.base = (
-            "https://api.github.com/repos/" + self.repo
-            if self.gh
-            else "https://gitlab.com/api/v4/projects/"
-            + urllib.parse.quote(self.repo, safe="")
-        )
+        self.host = host(project)
+        self.git_user = "x-access-token" if self.gh else "oauth2"
+        if self.gh:
+            api = (
+                "https://api.github.com"
+                if self.host == "github.com"
+                else f"https://{self.host}/api/v3"
+            )
+            self.base = api + "/repos/" + self.repo
+        else:
+            self.base = (
+                f"https://{self.host}/api/v4/projects/"
+                + urllib.parse.quote(self.repo, safe="")
+            )
         self.label = project.get("label", "halfwild")
         self.opener = urllib.request.build_opener(NoRedirect())
 

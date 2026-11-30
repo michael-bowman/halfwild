@@ -9,7 +9,7 @@ from pathlib import Path
 from . import agents, gitops, routes
 from .sandbox import verify
 from .state import State, dependencies
-from .tracker import Failure, Tracker
+from .tracker import Failure, Tracker, identity
 
 
 def atomic(path, obj):
@@ -269,7 +269,7 @@ class Engine:
 
     def configure(self, conf):
         projects = [
-            (p.get("tracker"), p.get("repo", "").casefold())
+            (identity(p) if p.get("tracker") else None, p.get("repo", "").casefold())
             for p in conf.get("projects", {}).values()
         ]
         if len(projects) != len(set(projects)):
@@ -309,19 +309,18 @@ class Engine:
                 if not (p.get("tracker") and p.get("repo")):
                     continue
                 repo = p["repo"].casefold()
+                tracker = identity(p)
                 found = db.execute(
                     "select name,tracker,repo from project_identity where name=? or (tracker=? and repo=?)",
-                    (name, p["tracker"], repo),
+                    (name, tracker, repo),
                 ).fetchall()
-                if found and any(
-                    tuple(row) != (name, p["tracker"], repo) for row in found
-                ):
+                if found and any(tuple(row) != (name, tracker, repo) for row in found):
                     raise ValueError(
                         "project identity changed; use a separate name and state for another repository"
                     )
                 db.execute(
                     "insert or ignore into project_identity values(?,?,?)",
-                    (name, p["tracker"], repo),
+                    (name, tracker, repo),
                 )
             db.commit()
         except BaseException:

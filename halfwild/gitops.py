@@ -33,7 +33,7 @@ def git(repo, *args, tracker=None):
     if tracker:
         import shlex
 
-        env.update(HW_HOST=tracker.host, HW_TOKEN=tracker.token)
+        env.update(HW_HOST=tracker.host, HW_USER=tracker.git_user, HW_TOKEN=tracker.token)
         helper = (
             "!"
             + shlex.quote(sys.executable)
@@ -116,8 +116,5 @@ if __name__ == "__main__" and sys.argv[1:] == ["credential", "get"]:
         fields.get("host") == os.environ["HW_HOST"]
         and fields.get("protocol") == "https"
     ):
-        print(
-            "username="
-            + ("x-access-token" if os.environ["HW_HOST"] == "github.com" else "oauth2")
-        )
+        print("username=" + os.environ.get("HW_USER", "oauth2"))
         print("password=" + os.environ["HW_TOKEN"])
