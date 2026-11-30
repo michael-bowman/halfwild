@@ -26,7 +26,10 @@ def files(work, patterns):
             continue
         if f.stat().st_size > 128000:
             raise ValueError("configured source file exceeds input budget")
-        found[rel] = f.read_text()
+        try:
+            found[rel] = f.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(f"configured source file is not UTF-8: {rel}") from None
     if sum(len(x.encode()) for x in found.values()) > 160000:
         raise ValueError("narrow context globs for this repository")
     return found
@@ -36,14 +39,42 @@ class InvalidReply(ValueError):
     """A completed model response could not be used as structured output."""
 
 
+REPLY_KEYS = ("edits", "depends_on", "consult", "advice")
+
+
 def parse_reply(text):
+    """Return the agent's JSON object, tolerating fences or surrounding prose.
+
+    Models sometimes wrap the requested object in a sentence or a code fence.
+    Rather than discard a completed (and possibly paid) turn, accept exactly one
+    top-level object that carries a recognized reply key.
+    """
     text = text.strip()
     if text.startswith("```") and text.endswith("```"):
         text = text.split("\n", 1)[1].rsplit("```", 1)[0]
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        raise InvalidReply("completed response contained invalid JSON") from None
+        pass
+    decoder = json.JSONDecoder()
+    candidates = []
+    position = text.find("{")
+    while position != -1:
+        try:
+            value, end = decoder.raw_decode(text, position)
+        except json.JSONDecodeError:
+            position = text.find("{", position + 1)
+            continue
+        if isinstance(value, dict) and any(k in value for k in REPLY_KEYS):
+            candidates.append(value)
+        position = text.find("{", end)
+    if len(candidates) == 1:
+        return candidates[0]
+    raise InvalidReply(
+        "completed response contained invalid JSON"
+        if not candidates
+        else "completed response contained several candidate replies"
+    )
 
 
 def apply(work, patterns, edits):
@@ -52,6 +83,10 @@ def apply(work, patterns, edits):
         raise ValueError("expected 1 to 32 edits")
     changed = {}
     for e in edits:
+        if not isinstance(e, dict) or not all(
+            isinstance(e.get(k), str) for k in ("path", "before", "after")
+        ):
+            raise ValueError("each edit needs string path, before and after")
         p = e["path"]
         before = e["before"]
         after = e["after"]
@@ -62,7 +97,7 @@ def apply(work, patterns, edits):
             raise ValueError("edit anchor must be unique")
         changed[p] = old.replace(before, after, 1)
     for p, v in changed.items():
-        (work / p).write_text(v)
+        (work / p).write_text(v, encoding="utf-8")
     return sorted(changed)
 
 
@@ -439,7 +474,7 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
         )
         if claude_dir:
             (home / ".claude").mkdir(mode=0o700)
-        (home / "request.txt").write_text(request)
+        (home / "request.txt").write_text(request, encoding="utf-8")
         env = {**ADAPTER_ENV.get(kind, {}), **cfg.get("env", {})}
         args = command(
             work,
@@ -457,10 +492,15 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
                 args, stdin=inp, stdout=subprocess.PIPE, stderr=err, text=True
             ) as proc:
                 # The service's supervisor observes receipts while this CLI is running.
-                timeout = threading.Timer(
-                    cfg.get("timeout", 300),
-                    lambda: proc.kill() if proc.poll() is None else None,
-                )
+                limit = cfg.get("timeout", 300)
+                expired = threading.Event()
+
+                def expire():
+                    if proc.poll() is None:
+                        expired.set()
+                        proc.kill()
+
+                timeout = threading.Timer(limit, expire)
                 timeout.daemon = True
                 timeout.start()
                 lines = []
@@ -482,6 +522,8 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
                             accepted = True
                 code = proc.wait()
                 timeout.cancel()
+            if expired.is_set():
+                raise RuntimeError(f"{kind} exceeded the {limit}s agent timeout")
             route_error(lines)
             if code:
                 err.seek(0)

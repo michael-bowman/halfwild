@@ -88,5 +88,54 @@ class DecodeRobustness(unittest.TestCase):
             agents.decode("unknown", [])
 
 
+class ReplyParsing(unittest.TestCase):
+    def test_plain_and_fenced_objects(self):
+        self.assertEqual(agents.parse_reply('{"edits":[]}'), {"edits": []})
+        self.assertEqual(agents.parse_reply('```json\n{"edits":[]}\n```'), {"edits": []})
+
+    def test_object_wrapped_in_prose_is_recovered(self):
+        text = 'Here is the fix:\n{"edits":[{"path":"a.py","before":"x = 1","after":"x = 2"}]}\nDone.'
+        self.assertEqual(agents.parse_reply(text)["edits"][0]["after"], "x = 2")
+
+    def test_braces_in_prose_are_ignored(self):
+        text = 'I used {curly} notes. {"depends_on":[3],"reason":"needs #3"}'
+        self.assertEqual(agents.parse_reply(text)["depends_on"], [3])
+
+    def test_ambiguous_or_missing_objects_are_invalid(self):
+        with self.assertRaises(agents.InvalidReply):
+            agents.parse_reply("no json here")
+        with self.assertRaises(agents.InvalidReply):
+            agents.parse_reply('{"edits":[]} or maybe {"depends_on":[2]}')
+        with self.assertRaises(agents.InvalidReply):
+            agents.parse_reply('{"unrelated": true} trailing words')
+
+
+class EditContract(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self.tmp.name)
+        (self.work / "a.py").write_text("name = 'caf\u00e9'\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_malformed_edits_are_rejected_with_a_clear_reason(self):
+        for edits in ([None], [{"path": "a.py", "before": "x"}], [{"path": "a.py", "before": 1, "after": "y"}]):
+            with self.subTest(edits=edits), self.assertRaisesRegex(ValueError, "string path, before and after"):
+                agents.apply(self.work, ["*.py"], edits)
+
+    def test_utf8_sources_round_trip(self):
+        agents.apply(self.work, ["*.py"], [{"path": "a.py", "before": "caf\u00e9", "after": "na\u00efve"}])
+        self.assertEqual((self.work / "a.py").read_text(encoding="utf-8"), "name = 'na\u00efve'\n")
+
+    def test_non_utf8_context_is_reported(self):
+        (self.work / "b.py").write_bytes(b"\xff\xfe")
+        with self.assertRaisesRegex(ValueError, "not UTF-8: b.py"):
+            agents.files(self.work, ["*.py"])
+
+
 if __name__ == "__main__":
     unittest.main()
