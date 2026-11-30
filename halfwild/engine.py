@@ -250,7 +250,7 @@ def finish_reply(s, rid, path, data, reply):
                 raise ValueError(
                     f"independent verification failed (exit {code}); see verify.log"
                 )
-            sha = gitops.commit(path, edits, spec["number"])
+            sha = gitops.commit(path, edits, spec["number"], spec.get("title", ""))
         atomic(path / "verified.json", {"commit": sha, "test": "pass"})
         s.finish(
             rid,
@@ -638,7 +638,9 @@ class Engine:
                 rid,
                 "review",
                 lambda: t.pr(branch, base),
-                lambda: t.create_pr(branch, base, j["issue"]),
+                lambda: t.create_pr(
+                    branch, base, j["issue"], json.loads(j["spec"]).get("title", "")
+                ),
             )
             marker = "<!-- halfwild:" + rid + " -->"
             self.effect(

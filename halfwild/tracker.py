@@ -150,22 +150,28 @@ class Tracker:
             elif r["source_project_id"] == r["target_project_id"]:
                 return r["web_url"]
 
-    def create_pr(self, branch, base, issue):
-        title = f"Fix #{issue}"
+    def create_pr(self, branch, base, issue, title=""):
+        from .gitops import subject
+
+        body = (
+            f"Closes #{issue}\n\n"
+            "Proposed by a HalfWild coding agent and independently verified with the "
+            "project's test command before publication."
+        )
         if self.gh:
             return self.call(
                 "/pulls",
                 "POST",
-                dict(title=title, head=branch, base=base, body=f"Closes #{issue}"),
+                dict(title=subject(issue, title), head=branch, base=base, body=body),
             )["html_url"]
         return self.call(
             "/merge_requests",
             "POST",
             dict(
-                title=title,
+                title=subject(issue, title),
                 source_branch=branch,
                 target_branch=base,
-                description=f"Closes #{issue}",
+                description=body,
             ),
         )["web_url"]
 

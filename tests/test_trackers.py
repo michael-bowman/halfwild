@@ -53,8 +53,10 @@ class TrackerTests(unittest.TestCase):
             with patch.object(
                 t, "call", return_value={"html_url": "review", "web_url": "review"}
             ) as req:
-                self.assertEqual(t.create_pr("fix", "main", 17), "review")
-                self.assertIn("Closes #17", req.call_args.args[2].values())
+                self.assertEqual(t.create_pr("fix", "main", 17, "Handle empty input"), "review")
+                sent = req.call_args.args[2]
+                self.assertEqual(sent["title"], "Fix #17: Handle empty input")
+                self.assertTrue(sent["body" if t.gh else "description"].startswith("Closes #17\n"))
             self.assertEqual(
                 t.notes(17), "/issues/17/" + ("comments" if t.gh else "notes")
             )
@@ -132,3 +134,21 @@ class RateLimitTests(unittest.TestCase):
             with self.assertRaises(Failure) as caught:
                 t.call("/issues")
         self.assertEqual((caught.exception.status, caught.exception.retry_after), (429, 7))
+
+
+class GitMessages(unittest.TestCase):
+    def test_subject_is_one_bounded_line(self):
+        from halfwild.gitops import subject
+
+        self.assertEqual(subject(3, ""), "Fix #3")
+        self.assertEqual(subject(3, "  Handle\n empty   input "), "Fix #3: Handle empty input")
+        self.assertLessEqual(len(subject(3, "x" * 300)), 100)
+
+    def test_git_diagnostic_drops_hints_and_credentials(self):
+        from halfwild.gitops import diagnostic
+
+        err = b"remote: denied\nfatal: unable to access 'https://user:secret@example.com/r.git/'\nhint: try again\n"
+        text = diagnostic(err)
+        self.assertNotIn("secret", text)
+        self.assertIn("unable to access", text)
+        self.assertEqual(diagnostic(b""), "")
