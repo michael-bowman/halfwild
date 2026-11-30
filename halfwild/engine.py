@@ -118,8 +118,7 @@ def worker(root, rid):
             )
         atomic(path / "reply.json", reply)
     except agents.InvalidReply as exc:
-        status = "advice_missing" if spec.get("role") == "consultant" else "failed"
-        s.finish(rid, status, {"reason": str(exc)})
+        retry_or_fail(s, rid, data, str(exc))
         return
     except routes.Rejected as exc:
         s.finish(
@@ -148,6 +147,42 @@ def worker(root, rid):
         )
         return
     finish_reply(s, rid, path, data, reply)
+
+
+class Unverified(ValueError):
+    """The proposed change was applied but failed the project's own tests."""
+
+
+def retry_or_fail(s, rid, data, reason, log=None):
+    """Requeue a definitively rejected worker turn if the project allows retries.
+
+    Only completed turns with unusable output reach here, never uncertain ones,
+    so a retry cannot duplicate an accepted change. The next attempt sees why
+    the previous one was rejected through its checkpoint.
+    """
+    spec = data["spec"]
+    limit = data.get("project", {}).get("max_attempts", 1)
+    if spec.get("role") != "consultant" and limit > 1:
+        prior = s.db.execute(
+            """select count(*) from runs r join runs me on me.id=?
+               where r.project=me.project and r.issue=me.issue
+               and r.role='worker' and r.state='retry'""",
+            (rid,),
+        ).fetchone()[0]
+        if prior + 1 < limit:
+            note = f"Attempt {prior + 1} of {limit} was rejected by the dispatcher: {reason}"
+            if log is not None and log.exists():
+                note += "\nTest output (tail):\n" + log.read_text(errors="replace")[-2000:]
+            s.finish(
+                rid,
+                "retry",
+                {
+                    "reason": f"retrying after attempt {prior + 1}: {reason}"[:200],
+                    "checkpoint": note[:4000],
+                },
+            )
+            return
+    s.finish(rid, "advice_missing" if spec.get("role") == "consultant" else "failed", {"reason": reason})
 
 
 def finish_reply(s, rid, path, data, reply):
@@ -234,6 +269,9 @@ def finish_reply(s, rid, path, data, reply):
             ),
         )
         return
+    if "edits" not in reply:
+        retry_or_fail(s, rid, data, "reply had no edits, dependency or consultation")
+        return
     try:
         edits = agents.apply(path / "work", p["editable"], reply["edits"])
         if data.get("demo"):
@@ -247,7 +285,7 @@ def finish_reply(s, rid, path, data, reply):
                 log=path / "verify.log",
             )
             if code:
-                raise ValueError(
+                raise Unverified(
                     f"independent verification failed (exit {code}); see verify.log"
                 )
             sha = gitops.commit(path, edits, spec["number"], spec.get("title", ""))
@@ -257,6 +295,11 @@ def finish_reply(s, rid, path, data, reply):
             "ready",
             {"commit": sha, "checkpoint": "Verified fix awaiting publication"},
         )
+    except (Unverified, TimeoutError) as exc:
+        retry_or_fail(s, rid, data, str(exc)[:160], path / "verify.log")
+    except ValueError as exc:
+        # Edit contract violations: the completed turn proposed unusable edits.
+        retry_or_fail(s, rid, data, "proposed edits rejected: " + str(exc)[:120])
     except Exception as exc:
         s.finish(rid, "failed", {"reason": type(exc).__name__ + ": " + str(exc)[:120]})
 
@@ -294,6 +337,9 @@ class Engine:
                 raise ValueError(
                     "consultant_attempts_per_route must be a positive integer"
                 )
+            attempts = p.get("max_attempts", 1)
+            if type(attempts) is not int or not 1 <= attempts <= 5:
+                raise ValueError("max_attempts must be between 1 and 5")
             test_timeout = p.get("test_timeout", 180)
             if type(test_timeout) is not int or not 1 <= test_timeout <= 3600:
                 raise ValueError("test_timeout must be between 1 and 3600 seconds")
@@ -556,7 +602,7 @@ class Engine:
                 dict(
                     spec=spec,
                     project={k: p[k] for k in ("context", "editable", "test")}
-                    | ({"test_timeout": p["test_timeout"]} if "test_timeout" in p else {}),
+                    | {k: p[k] for k in ("test_timeout", "max_attempts") if k in p},
                     agent_config=routes.definition(
                         self.conf,
                         spec.get("routing", {}).get("route", spec["agent"]),

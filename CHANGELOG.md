@@ -6,6 +6,7 @@
 - Antigravity CLI adapter (`antigravity`), so a Google AI subscription can work the backlog. The request is sent on stdin, slash-command expansion is disabled, and a provider location refusal holds the login profile instead of failing the issue.
 - Self-hosted GitLab and GitHub Enterprise Server through a per-project `host`.
 - `halfwild status --table` for a readable summary of tracked issues.
+- Opt-in `max_attempts` per project: a rejected fix returns to the queue with the rejection reason and test output, up to the limit.
 - Per-project `test_timeout`, and `runs/RUN/verify.log` with the tail of the verifier's output.
 - `pyproject.toml` (installable with pip or pipx) and GitHub Actions CI on Python 3.11 to 3.13.
 

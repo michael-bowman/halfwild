@@ -15,6 +15,8 @@ Closing a selected issue or removing its selection label cancels it. A recognize
 
 Independent verification runs the project's `test` command on a disposable copy with no network. It times out after `test_timeout` seconds (default 180, per project). The last 64 KB of its output is kept in `runs/RUN/verify.log`, so a rejected fix can be diagnosed without rerunning the agent.
 
+Set `max_attempts` (1 to 5, default 1) on a project to retry a completed turn that the dispatcher rejected: edits outside the contract, a reply with no usable action, or a fix that failed or timed out in independent verification. The issue returns to the queue, and the next attempt receives the rejection reason and the tail of the test output in its checkpoint. Uncertain or failed launches are never retried automatically.
+
 A missing private profile or another definite failure before CLI launch marks that run failed and frees capacity. A possibly accepted model call remains uncertain. An unreadable or missing dependency blocks its dependent issue. Retry delays for an individual publication are per run; explicit tracker rate limits apply to the project.
 
 ## Routing and consultation
