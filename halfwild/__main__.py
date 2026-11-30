@@ -27,6 +27,7 @@ def serve(cfg, root, once=False, config_path=None):
         endpoint.unlink(missing_ok=True)
         stop = False
         config_error = None
+        tick_error = None
 
         def halt(*_):
             nonlocal stop
@@ -56,7 +57,18 @@ def serve(cfg, root, once=False, config_path=None):
                             print(message, file=sys.stderr, flush=True)
                         config_error = message
                     if not config_error:
-                        engine.tick()
+                        try:
+                            engine.tick()
+                            tick_error = None
+                        except Exception as exc:
+                            # State is durable; log and retry on the next tick.
+                            if once:
+                                raise
+                            message = f"tick failed: {type(exc).__name__}: {str(exc)[:160]}"
+                            if tick_error != message:
+                                engine.state.event(None, message)
+                                print(message, file=sys.stderr, flush=True)
+                            tick_error = message
                     if once:
                         break
                     try:
@@ -121,6 +133,67 @@ def demo():
         finally:
             proc.terminate()
             proc.wait(timeout=10)
+
+
+def doctor(cfg):
+    """Check host tools, tracker access and every configured agent; report all results."""
+    from .routes import definition
+    from .sandbox import command
+
+    failures = 0
+
+    def report(ok, label, detail=""):
+        nonlocal failures
+        failures += not ok
+        print(("ok    " if ok else "FAIL  ") + label + (": " + detail if detail else ""))
+
+    for tool in ("git", "bwrap"):
+        report(bool(shutil.which(tool)), tool, shutil.which(tool) or "not on PATH")
+    for name, project in cfg.get("projects", {}).items():
+        try:
+            info = Tracker(project).call()
+            report(True, "project " + name, info.get("path_with_namespace", info.get("full_name", "")))
+        except KeyError as exc:
+            report(False, "project " + name, f"missing setting or environment variable {exc}")
+        except Exception as exc:
+            report(False, "project " + name, str(exc)[:160] or type(exc).__name__)
+    if not shutil.which("bwrap"):
+        print("Install bubblewrap to check agent CLIs.")
+        return 1
+    configured = [(name, name, agent) for name, agent in cfg.get("agents", {}).items() if "profile" in agent]
+    for name in cfg.get("profiles", {}):
+        try:
+            route, runtime = definition(cfg, name)
+            configured.append((name, route["agent"], runtime))
+        except Exception as exc:
+            report(False, "profile " + name, f"invalid configuration: {exc}")
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            subprocess.run(command(Path(d), ["/usr/bin/true"]), check=True, timeout=30)
+            report(True, "sandbox", "bubblewrap namespaces available")
+        except Exception as exc:
+            report(False, "sandbox", "bubblewrap could not start: " + type(exc).__name__)
+            return 1
+        for name, adapter, a in configured:
+            profile = Path(a["profile"]).expanduser()
+            if not profile.is_dir():
+                report(False, f"agent {name} ({adapter})", f"missing private profile {profile}")
+                continue
+            try:
+                with tempfile.TemporaryDirectory() as h:
+                    argv = command(
+                        Path(d),
+                        a.get("command", [adapter]) + ["--version"],
+                        home=Path(h),
+                        mounts=a.get("mounts", {}).items(),
+                        env=a.get("env", {}),
+                    )
+                    version = subprocess.check_output(argv, timeout=60, text=True, stderr=subprocess.STDOUT)
+                report(True, f"agent {name} ({adapter})", version.strip().splitlines()[-1][:120] if version.strip() else "")
+            except Exception as exc:
+                report(False, f"agent {name} ({adapter})", f"CLI did not start: {type(exc).__name__}")
+    print(f"{failures} problem(s) found." if failures else "All checks passed.")
+    return 1 if failures else 0
 
 
 def main():
@@ -280,48 +353,9 @@ def main():
         print("Released", count, "route hold(s).")
         return
     if args.action == "doctor":
-        from .sandbox import command
-        from .routes import definition
-
-        if not shutil.which("git") or not shutil.which("bwrap"):
-            raise RuntimeError("git and bubblewrap required")
-        for name, project in cfg["projects"].items():
-            t = Tracker(project)
-            info = t.call()
-            print(
-                name,
-                "connected",
-                info.get("path_with_namespace", info.get("full_name")),
-            )
-        with tempfile.TemporaryDirectory() as d:
-            subprocess.run(command(Path(d), ["/usr/bin/true"]), check=True)
-            configured = [
-                (name, name, agent)
-                for name, agent in cfg["agents"].items()
-                if "profile" in agent
-            ]
-            for name in cfg.get("profiles", {}):
-                route, runtime = definition(cfg, name)
-                configured.append((name, route["agent"], runtime))
-            for name, adapter, a in configured:
-                profile = Path(a["profile"]).expanduser()
-                if not profile.is_dir():
-                    raise ValueError(name + " missing private profile")
-                with tempfile.TemporaryDirectory() as h:
-                    argv = command(
-                        Path(d),
-                        a.get("command", [adapter]) + ["--version"],
-                        home=Path(h),
-                        mounts=a.get("mounts", {}).items(),
-                        env=a.get("env", {}),
-                    )
-                    print(
-                        name,
-                        subprocess.check_output(argv, timeout=60, text=True).strip(),
-                    )
-        return
+        return doctor(cfg)
     serve(cfg, root, args.action == "tick", args.config)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

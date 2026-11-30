@@ -265,6 +265,7 @@ class Engine:
     def __init__(self, conf, root):
         self.state = State(root)
         self.root = self.state.root
+        self.discovery_errors = {}
         self.configure(conf)
 
     def configure(self, conf):
@@ -489,7 +490,16 @@ class Engine:
                 if isinstance(exc, Failure) and exc.status == 429:
                     self.defer(name, max(exc.retry_after, 5))
                 allowed = {k for k in allowed if k[0] != name}
-                self.state.event(None, name + " discovery: " + str(exc)[:120])
+                detail = (str(exc) or type(exc).__name__)[:120]
+                if isinstance(exc, KeyError):
+                    detail = "missing setting or environment variable " + detail
+                # Record a persistent error once, not on every tick.
+                if self.discovery_errors.get(name) != detail:
+                    self.state.event(None, name + " discovery: " + detail)
+                    self.discovery_errors[name] = detail
+            else:
+                if self.discovery_errors.pop(name, None):
+                    self.state.event(None, name + " discovery recovered")
         return allowed
 
     def spawn(self, rid):

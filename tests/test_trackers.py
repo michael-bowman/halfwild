@@ -198,3 +198,24 @@ class SelfHostedTests(unittest.TestCase):
             conf["projects"]["campus"]["host"] = "gitlab.com"
             with self.assertRaises(ValueError):
                 Engine(conf, tmp)
+
+
+class DiscoveryErrorTests(unittest.TestCase):
+    def test_persistent_discovery_error_is_recorded_once(self):
+        conf = dict(projects=dict(app=dict(tracker="gitlab", repo="team/app", token_env="ABSENT_TOKEN")))
+        with TemporaryDirectory() as tmp, patch.dict("os.environ", {}, clear=False):
+            import os
+
+            os.environ.pop("ABSENT_TOKEN", None)
+            engine = Engine(conf, tmp)
+            for _ in range(3):
+                self.assertEqual(engine.discover(), set())
+            rows = engine.state.db.execute("select event from events where event like 'app discovery%'").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertIn("ABSENT_TOKEN", rows[0][0])
+            os.environ["ABSENT_TOKEN"] = "stand-in"
+            with patch.object(Tracker, "issues", return_value=iter([])):
+                engine.discover()
+            events = [r[0] for r in engine.state.db.execute("select event from events")]
+            self.assertIn("app discovery recovered", events)
+            os.environ.pop("ABSENT_TOKEN", None)
