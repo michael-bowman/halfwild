@@ -1,6 +1,6 @@
 # Coding agent profiles
 
-All four adapters use a noninteractive CLI. The dispatcher sends selected source files, tests and the issue text as context. The agent returns anchored text edits or a dependency checkpoint. The trusted runner accepts changes only to configured existing source files. The dispatcher targets small, independently testable fixes. It does not automatically grant write access to tests, invoke administrator tools, create new arbitrary files, or change project merge policy.
+All five adapters use a noninteractive CLI. The dispatcher sends selected source files, tests and the issue text as context. The agent returns anchored text edits or a dependency checkpoint. The trusted runner accepts changes only to configured existing source files. The dispatcher targets small, independently testable fixes. It does not automatically grant write access to tests, invoke administrator tools, create new arbitrary files, or change project merge policy.
 
 Each agent entry accepts `model`, an argv array called `command`, a private profile directory representing its home, optional environment overrides and a table of read-only executable/dependency mounts under `/opt`. Absolute host paths in mount values are operator choices. At execution, bubblewrap supplies a fresh PID namespace, private /tmp and /proc, system binaries, a read-only source tree and a disposable copy of the selected agent profile. Network is available for provider authentication and inference. Tests get a separate writable source copy and no network, authentication profile or tracker token. CLI profiles and runtime mounts are trusted inputs; keep profiles dedicated, permission-restricted and free of unrelated service credentials, hooks and plugins.
 
@@ -10,6 +10,7 @@ Each agent entry accepts `model`, an argv array called `command`, a private prof
 | claude | Mount the installed Claude native binary, e.g. as `/opt/bin/claude`. Use Claude's normal subscription sign-in with a dedicated home. Supply that profile and an explicit model. Headless print mode disables built-in tools and custom integrations; structured events identify the response. |
 | opencode | Mount the OpenCode CLI. Use its standalone auth flow in a private home, or its credential export/import via a private pipe selecting only the desired OAuth identity. HalfWild invokes `run --standalone`; XDG state resolves under the disposable home. It never attaches to the default background service. |
 | openclaw | Supply a dedicated OpenClaw profile named `halfwild` inside the home and all required runtime binaries. For an npm install, mount Node and the complete OpenClaw package with dependencies. Set `command` to Node plus the mounted openclaw.mjs. HalfWild uses `--profile halfwild agent --local` with a fresh session UUID. For a supported native CLI subscription route, mount that CLI, place it on the sandbox PATH and configure the profile's model. Keep messaging channels disabled. |
+| antigravity | Mount the Antigravity CLI binary, e.g. as `/opt/bin/agy`. Sign in once with a dedicated home (see below). HalfWild runs `-p -` with the request on stdin, `--output-format stream-json`, `--disable-slash-commands` and an explicit model. It sets `AGY_CLI_DISABLE_AUTO_UPDATE` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` inside the sandbox. |
 
 For example, a Claude entry can use:
 
@@ -40,6 +41,28 @@ CODEX_HOME="$HOME/.config/halfwild/profiles/codex/.codex" /absolute/path/to/runt
 ```
 
 For a noninteractive host whose operator already has an authorized Codex file-backed subscription session, provision that session's `auth.json` through a secure file mount and run `install -m600 /path/to/provisioned/auth.json "$HOME/.config/halfwild/profiles/codex/.codex/auth.json"`. Remove the temporary mount after provisioning. Keep this dedicated profile and tracker credentials outside the repository. The foreground controller reads the tracker token from the environment variable named in the project configuration.
+
+### Antigravity CLI with a Google subscription login
+
+Antigravity CLI (`agy`) lets a Google AI subscription do HalfWild work without API billing. Install it, then sign in once with a dedicated home so the token is stored as a file HalfWild can copy into each disposable sandbox home:
+
+```sh
+install -d -m700 "$HOME/.config/halfwild/profiles/antigravity"
+HOME="$HOME/.config/halfwild/profiles/antigravity" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy
+```
+
+Complete the Google sign-in, exit, and confirm that `.gemini/antigravity-cli/antigravity-oauth-token` exists in the profile. Keep the profile free of `.gemini/config` rules, skills, hooks and plugins so HalfWild's request is the only instruction the agent sees. List models with `agy models` and use an exact name:
+
+```toml
+[agents.antigravity]
+command = ["/opt/bin/agy"]
+profile = "~/.config/halfwild/profiles/antigravity"
+model = "gemini-3.8-flash-medium"
+[agents.antigravity.mounts]
+"/opt/bin/agy" = "/absolute/path/to/agy"
+```
+
+Antigravity CLI 1.5 cannot disable its built-in tools in headless mode. HalfWild never passes `--dangerously-skip-permissions`, mounts the source tree read-only, gives the agent a disposable home and keeps tracker tokens out of the sandbox. The network stays available for inference, so web tools remain reachable; use this adapter where that is acceptable for the repository. Google enforces regional availability: a provider location rejection is classified as an account-level hold on the login profile, and other work continues.
 
 ## Named authentication profiles
 

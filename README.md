@@ -20,7 +20,7 @@ The demo starts a worker, kills the dispatcher after the worker accepts the job 
 
 ## Connect projects
 
-Install bubblewrap and the agent CLIs you intend to use. [The adapter guide](docs/adapters.md) covers private login profiles and executable mounts for Codex CLI, Claude Code, OpenCode and OpenClaw. Start a single repository with [examples/config.toml](examples/config.toml) or copy the complete [two-project configuration](examples/backlog.toml):
+Install bubblewrap and the agent CLIs you intend to use. [The adapter guide](docs/adapters.md) covers private login profiles and executable mounts for Codex CLI, Claude Code, OpenCode, OpenClaw and Antigravity CLI. Start a single repository with [examples/config.toml](examples/config.toml) or copy the complete [two-project configuration](examples/backlog.toml):
 
 ```sh
 install -Dm600 examples/backlog.toml ~/.config/halfwild/config.toml

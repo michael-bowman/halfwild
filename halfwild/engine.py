@@ -117,9 +117,9 @@ def worker(root, rid):
                 before_launch,
             )
         atomic(path / "reply.json", reply)
-    except agents.InvalidReply:
+    except agents.InvalidReply as exc:
         status = "advice_missing" if spec.get("role") == "consultant" else "failed"
-        s.finish(rid, status, {"reason": "completed response contained invalid JSON"})
+        s.finish(rid, status, {"reason": str(exc)})
         return
     except routes.Rejected as exc:
         s.finish(
