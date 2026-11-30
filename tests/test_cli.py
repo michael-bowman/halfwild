@@ -32,5 +32,22 @@ class DoctorTests(unittest.TestCase):
             self.assertIn("problem(s) found", text)
 
 
+class StatusTableTests(unittest.TestCase):
+    def test_table_lists_each_issue_on_one_line(self):
+        from halfwild.__main__ import table
+
+        self.assertEqual(table([]), "No tracked issues.")
+        text = table([
+            dict(project="client", issue=3, phase="review", route="patch", model="m1", reason="https://x/pull/9"),
+            dict(project="service", issue=12, phase="waiting", route=None, agent="claude", model="m2",
+                 reason="dependency #3\n is open"),
+        ])
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[0].startswith("PROJECT"))
+        self.assertIn("claude", lines[2])
+        self.assertIn("dependency #3 is open", lines[2])
+
+
 if __name__ == "__main__":
     unittest.main()

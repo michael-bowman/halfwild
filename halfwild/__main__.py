@@ -135,6 +135,27 @@ def demo():
             proc.wait(timeout=10)
 
 
+def table(rows):
+    """Compact status view: one line per tracked issue."""
+    if not rows:
+        return "No tracked issues."
+    columns = [("PROJECT", "project"), ("ISSUE", "issue"), ("PHASE", "phase"),
+               ("ROUTE", "route"), ("MODEL", "model"), ("REASON", "reason")]
+    def value(row, key):
+        found = row.get(key) or {
+            "route": row.get("agent") or row.get("planned_agent"),
+            "model": row.get("planned_model"),
+        }.get(key)
+        return "" if found is None else str(found)
+
+    cells = [[value(r, key) for _, key in columns] for r in rows]
+    for line in cells:
+        line[-1] = " ".join(line[-1].split())[:70]
+    widths = [max(len(h), *(len(c[i]) for c in cells)) for i, (h, _) in enumerate(columns)]
+    render = lambda values: "  ".join(v.ljust(w) for v, w in zip(values, widths)).rstrip()
+    return "\n".join([render([h for h, _ in columns])] + [render(c) for c in cells])
+
+
 def doctor(cfg):
     """Check host tools, tracker access and every configured agent; report all results."""
     from .routes import definition
@@ -204,8 +225,10 @@ def main():
         "--config", type=Path, default=Path.home() / ".config/halfwild/config.toml"
     )
     sub = p.add_subparsers(dest="action", required=True)
-    for x in ["serve", "tick", "status", "doctor", "demo", "wake"]:
+    for x in ["serve", "tick", "doctor", "demo", "wake"]:
         sub.add_parser(x)
+    a = sub.add_parser("status")
+    a.add_argument("--table", action="store_true", help="print a human-readable table")
     a = sub.add_parser("worker", help=argparse.SUPPRESS)
     a.add_argument("run")
     a = sub.add_parser("explain")
@@ -249,7 +272,8 @@ def main():
         q = """select j.project,j.issue,j.phase,j.reason,j.run,j.checkpoint,
                r.agent,r.model,r.role,json_extract(a.route,'$.route') as route,
                json_extract(a.route,'$.primary') as requested_route,json_extract(a.route,'$.auth') as authentication_profile,
-               r.state as execution_state,r.pid as original_worker_pid
+               r.state as execution_state,r.pid as original_worker_pid,
+               json_extract(j.spec,'$.agent') as planned_agent,json_extract(j.spec,'$.model') as planned_model
                from jobs j left join runs r on r.id=j.run left join assignments a on a.run=r.id"""
         rows = s.db.execute(
             q
@@ -260,7 +284,10 @@ def main():
             ),
             (args.project, args.issue) if args.action == "explain" else (),
         ).fetchall()
-        print(json.dumps([dict(x) for x in rows], indent=2))
+        if args.action == "status" and args.table:
+            print(table([dict(x) for x in rows]))
+        else:
+            print(json.dumps([dict(x) for x in rows], indent=2))
         if args.action == "explain" and rows:
             job = rows[0]
             if job["phase"] in ("failed", "uncertain", "cancelled-uncertain"):
