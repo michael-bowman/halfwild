@@ -42,3 +42,7 @@ The controller checks its configuration between ticks and applies valid changes 
 ## Upgrading from 0.3
 
 Remove `context`, `editable`, `test`, `test_timeout`, `max_attempts`, `auto_merge`, `min_approvals` and `required_checks` from each project; the controller refuses to start while they are present. Agent `mounts` are no longer used. Jobs left in `publishing` or `merging` are held with an explanation (finish them on the tracker, then requeue), and `review` jobs become `handed_off`.
+
+## Moving work in from another dispatcher
+
+Point HalfWild at the same selection labels, and for each in-flight issue place or symlink its existing checkout or git worktree at `workspaces/PROJECT/ISSUE` under the state root before the first turn; HalfWild adopts it as-is, including uncommitted files and its current branch. Put the previous dispatcher's last checkpoint on the issue (or in the workspace) so the first HalfWild turn can find it. Pause the project (`halfwild pause`) until the other dispatcher has finished any active run on it.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.2
+
+### Added
+- An existing git worktree placed or symlinked at `workspaces/PROJECT/ISSUE` is adopted as the issue's workspace, so work can move to HalfWild from another dispatcher or a hand-made checkout without losing local files. A symlink that leads nowhere is reported instead of replaced.
+
 ## 0.5.1
 
 ### Fixed
