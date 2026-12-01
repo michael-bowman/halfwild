@@ -59,3 +59,22 @@ class StatusTableTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotifyExampleTests(unittest.TestCase):
+    def test_telegram_example_formats_and_sends(self):
+        import json
+        import subprocess
+        from pathlib import Path
+
+        script = Path(__file__).resolve().parents[1] / "examples" / "notify-telegram.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "curl"
+            fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$0")/args"\n')
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", TELEGRAM_BOT_TOKEN="t", TELEGRAM_CHAT_ID="42")
+            event = {"event": "held", "project": "app", "issue": 7, "title": "Fix it", "reason": "agent blocked: which region?"}
+            subprocess.run(["sh", str(script)], input=json.dumps(event).encode(), env=env, check=True)
+            args = (Path(tmp) / "args").read_text()
+        self.assertIn("text=HalfWild held: app#7 (Fix it) agent blocked: which region?", args)
+        self.assertIn("chat_id=42", args)
