@@ -87,6 +87,8 @@ class ReliabilityTests(unittest.TestCase):
                     repo="owner/repo",
                     base="main",
                     branch="halfwild/1",
+                    project_name="p",
+                    workspace=str(self.path / "work"),
                     agent_config={"profile": str(self.path / "absent")},
                 )
             )
@@ -100,7 +102,8 @@ class ReliabilityTests(unittest.TestCase):
         self.s.finish(self.rid, "done", {"reason": "agent reported done"})
         self.e.conf["agents"]["codex"] = {"model": "fixture"}
         tracker = Mock()
-        tracker.issues.return_value = [dict(number=1, title="t", body="", labels=[])]
+        tracker.activity.return_value = False
+        tracker.issues.return_value = [dict(number=1, title="fixture", body="", labels=[])]
         with patch("halfwild.engine.Tracker", return_value=tracker):
             self.assertEqual(self.e.discover(), set())
             self.assertEqual(self.row()[0], "handed_off")
@@ -108,7 +111,7 @@ class ReliabilityTests(unittest.TestCase):
             tracker.closed.return_value = True
             self.e.discover()
             self.assertEqual(tuple(self.row()), ("done", "closed on the tracker"))
-            tracker.issues.return_value = [dict(number=1, title="t", body="", labels=[])]
+            tracker.issues.return_value = [dict(number=1, title="fixture", body="", labels=[])]
             self.assertEqual(self.e.discover(), {("p", 1)})
             self.assertEqual(self.row()[0], "queued")
 
@@ -185,11 +188,12 @@ class ReliabilityTests(unittest.TestCase):
         self.e.conf["agents"]["codex"] = {"model": "small"}
         tracker = Mock()
         issues = [
-            dict(number=n, title="test", body="Depends on: #99" if n == 2 else "", labels=[])
+            dict(number=n, title="fixture", body="Depends on: #99" if n == 2 else "", labels=[])
             for n in (2, 3, 4)
         ]
         tracker.issues.side_effect = lambda: iter(issues)
         tracker.closed.return_value = False
+        tracker.activity.return_value = False
 
         def report(rid, n, reply):
             finish_reply(self.s, rid, dict(spec=dict(self.spec, number=n), project={}), reply)
@@ -224,6 +228,8 @@ class ReliabilityTests(unittest.TestCase):
                     "repo": "owner/repo",
                     "base": "main",
                     "branch": "halfwild/1",
+                    "project_name": "p",
+                    "workspace": str(self.path / "work"),
                     "agent_config": {},
                 }
             )
@@ -231,7 +237,7 @@ class ReliabilityTests(unittest.TestCase):
         script = """import signal,sys
 from unittest.mock import patch
 from halfwild.engine import worker
-def interrupted(kind, cfg, model, rid, work, request, ack, before_launch):
+def interrupted(kind, cfg, model, rid, work, request, ack, before_launch, **kw):
     before_launch()
     ack()
     signal.pause()

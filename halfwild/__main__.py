@@ -211,6 +211,44 @@ def check_agents(cfg, report):
             report(False, label, f"CLI did not start: {type(exc).__name__}")
 
 
+def report(args):
+    """Agent-side: record this turn's status for the scheduler (last report wins)."""
+    run_dir = os.environ.get("HALFWILD_RUN_DIR")
+    if not run_dir or not Path(run_dir).is_dir():
+        print("halfwild report runs inside a HalfWild turn (HALFWILD_RUN_DIR is not set)", file=sys.stderr)
+        return 2
+    if args.json:
+        value = json.loads(args.json)
+        if not isinstance(value, dict):
+            raise SystemExit("--json must be an object")
+    else:
+        value = {}
+        if args.status:
+            value["status"] = args.status
+        if args.depends_on:
+            value["depends_on"] = args.depends_on
+        if args.consult:
+            if not (args.tried and args.observed):
+                raise SystemExit("--consult needs --tried and --observed")
+            value["consult"] = dict(question=args.consult, tried=args.tried, observed=args.observed,
+                                    follow_up=args.follow_up)
+        if args.advice:
+            value["advice"] = args.advice
+        checkpoint = Path(args.checkpoint_file).read_text() if args.checkpoint_file else args.checkpoint
+        if checkpoint:
+            value["checkpoint"] = checkpoint
+        if args.reason:
+            value["reason"] = args.reason
+    if not any(k in value for k in ("status", "depends_on", "consult", "advice")):
+        raise SystemExit("give --status, --depends-on, --consult or --advice")
+    target = Path(run_dir) / "status.json"
+    temp = target.with_suffix(".new")
+    temp.write_text(json.dumps(value), encoding="utf-8")
+    os.replace(temp, target)
+    print("Reported:", ", ".join(sorted(value)))
+    return 0
+
+
 def main():
     os.umask(0o077)
     p = argparse.ArgumentParser(prog="halfwild")
@@ -246,6 +284,24 @@ def main():
     a.add_argument("project")
     a.add_argument("issue", type=int)
     a.add_argument("--reason", required=True)
+    a.add_argument("--fresh", action="store_true", help="start a new agent conversation")
+    for name in ("pause", "resume"):
+        a = sub.add_parser(name, help=f"{name} admission of new turns for a project")
+        a.add_argument("project")
+        if name == "pause":
+            a.add_argument("--reason", required=True)
+    a = sub.add_parser("report", help="(agents) report this turn's status")
+    a.add_argument("--status", choices=["done", "continue", "blocked"])
+    a.add_argument("--checkpoint")
+    a.add_argument("--checkpoint-file")
+    a.add_argument("--reason")
+    a.add_argument("--depends-on", type=int, nargs="+")
+    a.add_argument("--consult", help="question for the consultant")
+    a.add_argument("--tried")
+    a.add_argument("--observed")
+    a.add_argument("--follow-up", action="store_true")
+    a.add_argument("--advice", help="(consultants) advice for the worker")
+    a.add_argument("--json", help="the whole status as a JSON object")
     a = sub.add_parser("resolve")
     a.add_argument("run")
     a.add_argument("kind", choices=["agent"])
@@ -260,6 +316,8 @@ def main():
         return demo()
     if args.action == "worker":
         return worker(root, args.run)
+    if args.action == "report":
+        return report(args)
     if args.action == "wake":
         with socket.socket(socket.AF_UNIX) as c:
             c.connect(str(root / "control.sock"))
@@ -284,6 +342,8 @@ def main():
         ).fetchall()
         if args.action == "status" and args.table:
             print(table([dict(x) for x in rows]))
+            for project, why in s.paused().items():
+                print(f"Paused: {project} ({why})")
         else:
             print(json.dumps([dict(x) for x in rows], indent=2))
         if args.action == "explain" and rows:
@@ -311,6 +371,15 @@ def main():
         with (root / "controller.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             s.requeue(args.project, args.issue, args.reason)
+            if args.fresh:
+                s.forget_session(args.project, args.issue)
+        return
+    if args.action in ("pause", "resume"):
+        if args.action == "pause":
+            s.pause(args.project, args.reason)
+        else:
+            s.resume(args.project)
+        print(f"{args.project} {args.action}d.")
         return
     if args.action == "reroute":
         with (root / "controller.lock").open("a") as lock:

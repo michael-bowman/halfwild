@@ -195,9 +195,9 @@ class Backlog(unittest.TestCase):
         self.assertEqual(len(spec["history"]), 2)
         finish(run, spec, {"advice": "repair zero case"})
         run, spec = allocate()
-        finish(run, spec, {"consult": question})
+        finish_reply(self.e.state, run, {"spec": spec, "project": {"max_consultations": 2}}, {"consult": question})
         self.assertIn(
-            "ladder exhausted", self.db.execute("select reason from jobs").fetchone()[0]
+            "consultation limit reached", self.db.execute("select reason from jobs").fetchone()[0]
         )
 
     def test_dependency_does_not_consult_and_uncertainty_does_not_fall_back(self):

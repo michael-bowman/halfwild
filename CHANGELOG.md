@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0
+
+Everything needed to run HalfWild as a daily driver.
+
+### Added
+- Each issue keeps its own persistent clone across turns, removed `workspace_retention_days` (default 7) after the issue is closed. A damaged clone is set aside and re-created from the issue branch.
+- Turns resume the agent's previous conversation (Codex threads, Claude Code and OpenClaw sessions, OpenCode sessions, Antigravity conversations). A route change, an unresumable session or `halfwild requeue --fresh` starts a new one.
+- Graceful deadlines: the assignment states when the turn ends, a `stop-requested` file appears near the end, and a turn stopped at its deadline is resumed rather than marked uncertain. A CLI error after the turn started is resumed the same way.
+- Process custody: the worker is a child subreaper, so everything the agent starts, including detached daemons, is found and stopped when the turn ends. No systemd or privileges needed, so it works in containers.
+- `halfwild report` for agents to record their status and checkpoint at any point in a turn. A JSON object at the end of the final message still works.
+- First-class `reasoning` (`low`, `medium`, `high`, `xhigh`) and `fast` on profiles and agents, with per-issue `reasoning:LEVEL` and `fast:on` labels. Unsupported combinations wait with a clear reason.
+- New comments and description edits wake held and handed-off issues for another turn.
+- Notifications through a `notify` command or `notify_url` webhook, once per event, with a Telegram example.
+- Consultation follow-ups with the same consultant; `max_consultations` and `consultation_exchanges` per project.
+- `token_command` to fetch the tracker token from a secret manager. The token variable is removed from agents' environment unless `share_token = true`.
+- `halfwild pause` / `resume PROJECT`, a configurable `hold_label`, an optional per-project `instructions` reference, and an automatic database backup before schema migrations.
+
+### Changed
+- Changing an idle issue's `profile:` label moves it to that route with a fresh conversation.
+- A CLI that fails before accepting the turn marks the run failed (nothing ran) instead of uncertain.
+
 ## 0.4.0
 
 HalfWild is now a dispatcher only. It selects issues, respects dependencies, chooses the agent, model and login, and watches the tracker. The agent does the work, with its own tools and access, and the tracker decides when an issue is finished.

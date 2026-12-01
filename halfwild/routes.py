@@ -56,10 +56,13 @@ def definition(conf, alias, legacy=False):
         "auth:"
         + hashlib.sha256(json.dumps([auth, config.get("profile")]).encode()).hexdigest()
     )
+    tuning = profiles.get(alias, {}) if alias in profiles and not legacy else config
     return dict(
         route=alias,
         agent=adapter,
         model=model,
+        reasoning=tuning.get("reasoning"),
+        fast=bool(tuning.get("fast", False)),
         auth=auth,
         method=method,
         key=key,

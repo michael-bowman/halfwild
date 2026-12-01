@@ -1,5 +1,8 @@
 import fcntl
+import hashlib
 import json
+import shlex
+import shutil
 import os
 import subprocess
 import sys
@@ -46,6 +49,16 @@ def birth(pid):
         return None
 
 
+def seen_hash(spec):
+    return hashlib.sha256((spec.get("title", "") + "\0" + spec.get("body", "")).encode()).hexdigest()[:16]
+
+
+def session_role(spec):
+    if spec.get("role") == "consultant":
+        return f"consultant:{spec.get('round', 1)}"
+    return "worker"
+
+
 def worker(root, rid):
     s = State(root)
     path = s.root / "runs" / rid
@@ -68,6 +81,10 @@ def worker(root, rid):
             time.sleep(2)
             reply = {"status": "done"}
         else:
+            cfg = data["agent_config"]
+            limit = cfg.get("timeout", 3600)
+            deadline = time.strftime("%H:%M UTC", time.gmtime(time.time() + limit))
+            report = " ".join(shlex.quote(x) for x in (sys.executable, "-m", "halfwild", "report"))
             job = dict(
                 number=spec["number"],
                 title=spec.get("title", ""),
@@ -79,27 +96,51 @@ def worker(root, rid):
                 closed_dependencies=spec.get("closed_dependencies", []),
                 ladder=spec.get("ladder", []),
                 history=spec.get("history", []),
+                instructions=data.get("instructions"),
+                woken=spec.get("woken", False),
+                deadline=deadline,
+                stop_file=str(path / "stop-requested"),
+                report=report,
             )
             consultant = spec.get("role") == "consultant"
             request = agents.consultant_prompt(job) if consultant else agents.prompt(job)
+            route = spec.get("routing", {}).get("key") or f"legacy:{spec['agent']}:{spec['model']}"
+            role = session_role(spec)
+            project, issue = data["project_name"], spec["number"]
+            session = None if data.get("fresh") else s.session(project, issue, role, route)
 
             def ack():
                 atomic(path / "agent-accepted.json", {"at": time.time(), "kind": spec["agent"]})
 
-            reply = agents.run_agent(
+            turn = agents.run_agent(
                 spec["agent"],
-                data["agent_config"],
+                cfg,
                 spec["model"],
                 rid,
-                path / "work",
+                Path(data["workspace"]),
                 request,
                 ack,
                 before_launch,
+                run_dir=path,
+                session=session,
+                reasoning=spec.get("reasoning"),
+                fast=spec.get("fast", False),
+                strip_env=data.get("strip_env", []),
+                extra_env={
+                    "HALFWILD_RUN": rid,
+                    "HALFWILD_RUN_DIR": str(path),
+                    "HALFWILD_ROOT": str(s.root),
+                    "HALFWILD_PROJECT": project,
+                    "HALFWILD_ISSUE": str(issue),
+                },
             )
+            if turn.get("session"):
+                s.save_session(project, issue, role, route, turn["session"])
+            reply = turn["reply"]
         atomic(path / "reply.json", reply)
     except agents.InvalidReply as exc:
         consultant = data.get("spec", {}).get("role") == "consultant"
-        s.finish(rid, "advice_missing" if consultant else "held", {"reason": str(exc)})
+        s.finish(rid, "advice_missing" if consultant else "held", {"reason": str(exc), "seen": seen_hash(data.get("spec", {}))})
         return
     except routes.Rejected as exc:
         s.finish(
@@ -111,6 +152,9 @@ def worker(root, rid):
                 "until": time.time() + exc.delay if exc.delay is not None else None,
             },
         )
+        return
+    except agents.NotStarted as exc:
+        s.finish(rid, "failed", {"reason": str(exc)[:200]})
         return
     except Exception as exc:
         reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
@@ -130,35 +174,50 @@ def finish_reply(s, rid, data, reply):
     """Record the agent's scheduling status. The work itself is never inspected."""
     spec = data["spec"]
     consultant = spec.get("role") == "consultant"
+
+    def fin(status, result):
+        if not consultant:
+            result.setdefault("seen", seen_hash(spec))
+        s.finish(rid, status, result)
     if not isinstance(reply, dict):
-        s.finish(rid, "advice_missing" if consultant else "held", {"reason": "agent status must be an object"})
+        fin("advice_missing" if consultant else "held", {"reason": "agent status must be an object"})
         return
     history = spec.get("history", [])
     if consultant:
         advice = reply.get("advice")
         if not isinstance(advice, str) or not 0 < len(advice.strip()) <= 12000:
-            s.finish(rid, "advice_missing", {"reason": "consultant returned no usable advice"})
+            fin("advice_missing", {"reason": "consultant returned no usable advice"})
             return
-        s.finish(rid, "advised", {"level": len(history), "advice": advice})
+        fin("advised", {"level": len(history), "advice": advice})
         return
     if "consult" in reply:
         question = reply["consult"]
         ladder = spec.get("ladder", [])
-        if len(history) >= len(ladder):
-            s.finish(rid, "held", {"reason": "consultation ladder exhausted or disabled"})
+        limits = data.get("project", {})
+        if not ladder:
+            fin("held", {"reason": "consultation is not configured for this project"})
             return
         if not isinstance(question, dict) or any(
             not isinstance(question.get(k), str) or not 0 < len(question[k].strip()) <= 4000
             for k in ("question", "tried", "observed")
         ):
-            s.finish(rid, "held", {"reason": "consultation requires question, tried and observed"})
+            fin("held", {"reason": "consultation requires question, tried and observed"})
             return
-        s.finish(
-            rid,
+        last = history[-1]["round"] if history else 0
+        exchanges = sum(1 for h in history if h["round"] == last)
+        if question.get("follow_up") is True and last and exchanges < limits.get("consultation_exchanges", 3):
+            round_ = last
+        else:
+            round_ = last + 1
+        if round_ > limits.get("max_consultations", 3):
+            fin("held", {"reason": "consultation limit reached for this issue"})
+            return
+        fin(
             "consult",
             {
                 "question": {k: question[k] for k in ("question", "tried", "observed")},
                 "level": len(history) + 1,
+                "round": round_,
                 "ladder": ladder,
             },
         )
@@ -170,11 +229,10 @@ def finish_reply(s, rid, data, reply):
             or not deps
             or not all(type(x) is int and x > 0 and x != spec["number"] for x in deps)
         ):
-            s.finish(rid, "held", {"reason": "agent reported an invalid dependency"})
+            fin("held", {"reason": "agent reported an invalid dependency"})
             return
         if set(deps).issubset(spec.get("closed_dependencies", [])):
-            s.finish(
-                rid,
+            fin(
                 "held",
                 {
                     "reason": "agent waited again on dependencies already closed",
@@ -182,8 +240,7 @@ def finish_reply(s, rid, data, reply):
                 },
             )
             return
-        s.finish(
-            rid,
+        fin(
             "blocked",
             dict(
                 depends_on=deps,
@@ -195,8 +252,7 @@ def finish_reply(s, rid, data, reply):
     status = reply.get("status")
     checkpoint = str(reply.get("checkpoint") or "")[:4000]
     if status == "done":
-        s.finish(
-            rid,
+        fin(
             "done",
             {"reason": "agent reported done; waiting for the tracker to close the issue", "checkpoint": checkpoint},
         )
@@ -205,18 +261,17 @@ def finish_reply(s, rid, data, reply):
         row = s.db.execute("select turns from jobs where run=?", (rid,)).fetchone()
         turns = (row[0] if row else 0) + 1
         if turns >= limit:
-            s.finish(
-                rid,
+            fin(
                 "held",
                 {"reason": f"turn limit reached ({turns} consecutive turns); requeue to continue", "checkpoint": checkpoint},
             )
         else:
-            s.finish(rid, "continue", {"reason": f"agent continuing (turn {turns + 1} of {limit})", "checkpoint": checkpoint})
+            fin("continue", {"reason": f"agent continuing (turn {turns + 1} of {limit})", "checkpoint": checkpoint})
     elif status == "blocked":
         reason = " ".join(str(reply.get("reason") or "agent needs the owner").split())
-        s.finish(rid, "held", {"reason": "agent blocked: " + reason[:300], "checkpoint": checkpoint})
+        fin("held", {"reason": "agent blocked: " + reason[:300], "checkpoint": checkpoint})
     else:
-        s.finish(rid, "held", {"reason": f"agent reported unknown status {str(status)[:40]!r}"})
+        fin("held", {"reason": f"agent reported unknown status {str(status)[:40]!r}"})
 
 
 class Engine:
@@ -251,15 +306,33 @@ class Engine:
                 raise ValueError(
                     "consultant_attempts_per_route must be a positive integer"
                 )
-            turns = p.get("max_turns", 5)
-            if type(turns) is not int or not 1 <= turns <= 50:
-                raise ValueError("max_turns must be between 1 and 50")
+            for option, low, high, default in (
+                ("max_turns", 1, 50, 5),
+                ("max_consultations", 1, 10, 3),
+                ("consultation_exchanges", 1, 10, 3),
+                ("workspace_retention_days", 0, 3650, 7),
+            ):
+                value = p.get(option, default)
+                if type(value) is not int or not low <= value <= high:
+                    raise ValueError(f"{option} must be between {low} and {high}")
+            for option in ("hold_label", "instructions", "token_env"):
+                if option in p and not (isinstance(p[option], str) and p[option]):
+                    raise ValueError(option + " must be a non-empty string")
+            if type(p.get("share_token", False)) is not bool:
+                raise ValueError("share_token must be true or false")
             for option in ("enabled_profiles", "consultants"):
                 value = p.get(option, [])
                 if not isinstance(value, list) or not all(
                     isinstance(x, str) and x for x in value
                 ):
                     raise ValueError(option + " must be a list of names")
+        for kind, table in (("profile", conf.get("profiles", {})), ("agent", conf.get("agents", {}))):
+            for alias, entry in table.items():
+                if entry.get("reasoning") is not None and entry["reasoning"] not in agents.REASONING:
+                    raise ValueError(f"{kind} {alias}: reasoning must be one of {', '.join(agents.REASONING)}")
+        notify = conf.get("notify")
+        if notify is not None and not (isinstance(notify, list) and notify and all(isinstance(x, str) for x in notify)):
+            raise ValueError("notify must be a command as a list of strings")
         db = self.state.db
         db.execute("begin immediate")
         try:
@@ -310,22 +383,39 @@ class Engine:
                     n = issue["number"]
                     seen.add(n)
                     current = self.state.db.execute(
-                        "select phase from jobs where project=? and issue=?", (name, n)
+                        "select phase,turn_ended,seen from jobs where project=? and issue=?", (name, n)
                     ).fetchone()
+                    labels = issue["labels"]
+                    hold = p.get("hold_label", "halfwild:blocked")
+                    woken = False
                     if current and current["phase"] in ("done", "cancelled"):
                         # Reopened or relabelled: new work for the same issue.
                         self.state.db.execute(
-                            "update jobs set phase='waiting',reason='reopened',turns=0 where project=? and issue=?",
+                            "update jobs set phase='waiting',reason='reopened',turns=0,closed_at=null where project=? and issue=?",
                             (name, n),
                         )
+                    elif current and current["phase"] in ("held", "handed_off"):
+                        if hold in labels or not self.has_activity(tracker, issue, current):
+                            continue
+                        woken = True
+                        self.state.db.execute(
+                            "update jobs set phase='waiting',reason='woken by new issue activity',turns=0 where project=? and issue=?",
+                            (name, n),
+                        )
+                        self.state.event(None, f"{name}#{n} woken by new issue activity")
                     elif current and current["phase"] not in ("waiting", "queued"):
                         continue
-                    labels = issue["labels"]
+                    previous = self.state.db.execute(
+                        "select spec from jobs where project=? and issue=?", (name, n)
+                    ).fetchone()
+                    if not woken and previous and json.loads(previous[0] or "{}").get("woken"):
+                        woken = True  # still waiting to run the wake turn
                     reason = ""
                     spec = dict(
                         issue,
                         agent="",
                         model="",
+                        woken=woken,
                         priority=min(
                             (
                                 int(x[9:])
@@ -343,9 +433,15 @@ class Engine:
                         (name, n),
                     ).fetchall()
                     spec["history"] = [
-                        {"question": json.loads(h["question"]), "advice": h["advice"]}
+                        {
+                            "question": json.loads(h["question"]),
+                            "advice": h["advice"],
+                            "round": h["round"] or h["level"],
+                        }
                         for h in history
                     ]
+                    if history:
+                        spec["round"] = history[-1]["round"] or history[-1]["level"]
                     ladder = p.get("consultants", [])
                     choices = [
                         label[11:]
@@ -369,6 +465,8 @@ class Engine:
                         "select route from job_routes where project=? and issue=?",
                         (name, n),
                     ).fetchone()
+                    if pin and not pending and self.label_reroute(name, n, p, labels, json.loads(pin[0])):
+                        pin = None
                     try:
                         route = routes.select(
                             self.conf,
@@ -389,7 +487,7 @@ class Engine:
                             }
                             if pending
                             else set(),
-                            consultant=ladder[history[-1]["level"] - 1]
+                            consultant=ladder[min(spec.get("round", 1), len(ladder)) - 1]
                             if pending
                             else None,
                             pinned=json.loads(pin[0]) if pin and not pending else None,
@@ -397,9 +495,11 @@ class Engine:
                         spec.update(
                             agent=route["agent"], model=route["model"], routing=route
                         )
-                    except (routes.Unavailable, KeyError, IndexError) as exc:
+                        spec["reasoning"], spec["fast"] = self.tuning(route, labels)
+                        agents.check_settings(route["agent"], spec["reasoning"], spec["fast"])
+                    except (routes.Unavailable, KeyError, IndexError, ValueError) as exc:
                         reason = str(exc)
-                    if "halfwild:blocked" in labels:
+                    if hold in labels:
                         reason = "tracker hold"
                     if not reason:
                         try:
@@ -446,8 +546,9 @@ class Engine:
                             "closed or selection label removed",
                         )
                     self.state.db.execute(
-                        "update jobs set phase=?,reason=? where project=? and issue=? and phase=?",
-                        (phase, why, name, j["issue"], j["phase"]),
+                        """update jobs set phase=?,reason=?,closed_at=case when ?='done' then ? else closed_at end
+                           where project=? and issue=? and phase=?""",
+                        (phase, why, phase, time.time(), name, j["issue"], j["phase"]),
                     )
             except Exception as exc:
                 if isinstance(exc, Failure) and exc.status == 429:
@@ -464,6 +565,43 @@ class Engine:
                 if self.discovery_errors.pop(name, None):
                     self.state.event(None, name + " discovery recovered")
         return allowed
+
+    def has_activity(self, tracker, issue, current):
+        """New human activity on a held or handed-off issue since its last turn."""
+        ended = current["turn_ended"]
+        if ended is None:
+            return False
+        if current["seen"] and current["seen"] != seen_hash(issue):
+            return True
+        updated = issue.get("updated_at")
+        if updated is not None and updated <= ended:
+            return False
+        return tracker.activity(issue["number"], ended)
+
+    def label_reroute(self, name, n, project, labels, pinned):
+        """An idle issue whose profile label now names another route is rerouted."""
+        if not any(v.startswith(("profile:", "agent:")) for v in labels):
+            return False
+        try:
+            wanted = routes.select(self.conf, project, labels, self.state.db)
+        except (routes.Unavailable, KeyError, IndexError):
+            return False
+        if wanted["primary"] == pinned.get("primary"):
+            return False
+        self.state.db.execute("delete from job_routes where project=? and issue=?", (name, n))
+        self.state.forget_session(name, n, "worker")
+        self.state.event(None, f"{name}#{n} rerouted by label to {wanted['primary']}")
+        return True
+
+    def tuning(self, route, labels):
+        reasoning = route.get("reasoning")
+        fast = bool(route.get("fast", False))
+        for label in labels:
+            if label.startswith("reasoning:"):
+                reasoning = label.split(":", 1)[1]
+            elif label in ("fast:on", "fast:off"):
+                fast = label == "fast:on"
+        return reasoning, fast
 
     def spawn(self, rid):
         # Workers and their agents run in the operator's own environment.
@@ -498,6 +636,9 @@ class Engine:
                 pass_fds=(lock.fileno(),),
             )
 
+    def workspace(self, project, issue):
+        return self.root / "workspaces" / project / str(issue)
+
     def start(self, rid):
         row = self.state.db.execute("select * from jobs where run=?", (rid,)).fetchone()
         spec = json.loads(row["spec"])
@@ -505,21 +646,30 @@ class Engine:
         path = self.root / "runs" / rid
         base = p.get("base", "main")
         branch = f"halfwild/{row['issue']}"
+        work = self.workspace(row["project"], row["issue"])
         try:
             path.mkdir(parents=True)
             demo = self.conf.get("demo", False)
             if demo:
-                (path / "work").mkdir()
+                work.mkdir(parents=True, exist_ok=True)
             else:
-                gitops.prepare(path / "work", Tracker(p), base, branch)
+                gitops.prepare(work, Tracker(p), base, branch)
             atomic(
                 path / "assignment.json",
                 dict(
                     spec=spec,
-                    project={"max_turns": p.get("max_turns", 5)},
+                    project={
+                        k: p[k]
+                        for k in ("max_turns", "max_consultations", "consultation_exchanges")
+                        if k in p
+                    },
+                    project_name=row["project"],
                     repo=p.get("repo", ""),
                     base=base,
                     branch=branch,
+                    workspace=str(work),
+                    instructions=p.get("instructions"),
+                    strip_env=[] if p.get("share_token") else [p["token_env"]] if p.get("token_env") else [],
                     agent_config=routes.definition(
                         self.conf,
                         spec.get("routing", {}).get("route", spec["agent"]),
@@ -568,7 +718,73 @@ class Engine:
                     {"reason": f"Inspect retained original run files: {type(exc).__name__}"},
                 )
         allowed = self.discover() if not self.conf.get("demo") else {("demo", 1)}
+        paused = self.state.paused()
+        allowed = {k for k in allowed if k[0] not in paused}
+        self.notify_pending()
+        self.clean_workspaces()
         while rid := self.state.reserve(
             self.conf.get("slots", 2), allowed, self.conf.get("consultant_slots", 1)
         ):
             self.start(rid)
+
+    NOTIFY_PHASES = ("held", "uncertain", "failed", "cancelled-uncertain")
+
+    def notify_pending(self):
+        """Tell a person once about each new state that needs them."""
+        if not (self.conf.get("notify") or self.conf.get("notify_url")):
+            return
+        db = self.state.db
+        events = []
+        marks = ",".join("?" * len(self.NOTIFY_PHASES))
+        for j in db.execute(
+            f"select project,issue,phase,reason,run,spec from jobs where phase in ({marks})",
+            self.NOTIFY_PHASES,
+        ):
+            key = f"job:{j['project']}#{j['issue']}:{j['phase']}:{j['run']}:{j['reason']}"
+            spec = json.loads(j["spec"] or "{}")
+            events.append((key, dict(event=j["phase"], project=j["project"], issue=j["issue"],
+                                     title=spec.get("title", ""), reason=j["reason"], run=j["run"])))
+        for h in db.execute("select key,reason,until from route_holds where until is null or until>?", (time.time(),)):
+            key = f"route:{h['key']}:{h['reason']}:{h['until']}"
+            events.append((key, dict(event="route_hold", route=h["key"][:16], reason=h["reason"], until=h["until"])))
+        for key, payload in events:
+            digest = hashlib.sha256(key.encode()).hexdigest()
+            if db.execute("select 1 from notified where key=?", (digest,)).fetchone():
+                continue
+            if self.send(payload):
+                db.execute("insert or replace into notified values(?,?)", (digest, time.time()))
+
+    def send(self, payload):
+        body = json.dumps(payload).encode()
+        try:
+            if self.conf.get("notify"):
+                subprocess.run(self.conf["notify"], input=body, timeout=30, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if self.conf.get("notify_url"):
+                import urllib.request
+
+                req = urllib.request.Request(self.conf["notify_url"], data=body,
+                                             headers={"Content-Type": "application/json"}, method="POST")
+                urllib.request.urlopen(req, timeout=20).close()
+            return True
+        except Exception as exc:
+            message = f"notification failed: {type(exc).__name__}"
+            if self.discovery_errors.get("notify") != message:
+                self.state.event(None, message)
+                self.discovery_errors["notify"] = message
+            return False
+
+    def clean_workspaces(self):
+        """Remove a finished issue's clone after the project's retention period."""
+        now = time.time()
+        for j in self.state.db.execute(
+            "select project,issue,closed_at from jobs where phase='done' and closed_at is not null"
+        ).fetchall():
+            p = self.conf.get("projects", {}).get(j["project"], {})
+            if now - j["closed_at"] < p.get("workspace_retention_days", 7) * 86400:
+                continue
+            work = self.workspace(j["project"], j["issue"])
+            if work.exists():
+                shutil.rmtree(work, ignore_errors=True)
+                self.state.forget_session(j["project"], j["issue"])
+                self.state.event(None, f"{j['project']}#{j['issue']} workspace removed")

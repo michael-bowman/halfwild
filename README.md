@@ -20,22 +20,24 @@ For example, Claude Code can work on a GitHub client while Codex CLI works on a 
 flowchart LR
     T[(GitHub / GitLab issues)] -- "labelled halfwild" --> C["Controller<br/>SQLite state, slots, routes"]
     C -- "reserve run, pin route" --> W["Detached worker"]
-    W -- "issue + fresh clone on halfwild/N" --> A["Agent CLI<br/>Codex · Claude Code · OpenCode<br/>OpenClaw · Antigravity"]
+    W -- "issue, its own clone on halfwild/N,<br/>resumed conversation" --> A["Agent CLI<br/>Codex · Claude Code · OpenCode<br/>OpenClaw · Antigravity"]
     A -- "does the work: commits, pushes,<br/>reviews, closes the issue" --> T
-    A -- "status: done, continue,<br/>blocked or depends on #N" --> W
+    A -- "halfwild report: done, continue,<br/>blocked or depends on #N" --> W
     W --> C
     C -. "optional advice" .-> K["Consultant route"]
 ```
 
-Each turn, the agent gets the issue text, a fresh clone of the repository on branch `halfwild/N` (continuing that branch if it already exists) and any checkpoint from its previous turn. It ends its final message with a small status object, which is the only thing HalfWild reads:
+Each issue gets its own persistent clone on branch `halfwild/N`, and each turn resumes the agent's previous conversation, so uncommitted work and context carry over. The assignment states the turn's deadline; near it HalfWild asks the agent to checkpoint, and at it the turn is stopped and resumed later. Anything the agent left running is stopped when the turn ends. The agent reports where things stand with `halfwild report` (or a JSON object at the end of its final message), which is the only thing HalfWild reads:
 
 | Status | HalfWild's response |
 |---|---|
-| `{"status":"done"}` | Waits for the tracker. The issue is complete when it is closed. |
-| `{"status":"continue","checkpoint":"..."}` | Queues another turn with the checkpoint, up to `max_turns` in a row. |
-| `{"status":"blocked","reason":"..."}` | Holds the issue for its owner until `halfwild requeue`. |
-| `{"depends_on":[17]}` | Waits until issue #17 is closed, then resumes. |
-| `{"consult":{...}}` | Asks the project's consultant route, then resumes with the advice. |
+| `halfwild report --status done` | Waits for the tracker. The issue is complete when it is closed. |
+| `--status continue --checkpoint "..."` | Queues another turn with the checkpoint, up to `max_turns` in a row. |
+| `--status blocked --reason "..."` | Holds the issue until someone comments on it or runs `halfwild requeue`. |
+| `--depends-on 17` | Waits until issue #17 is closed, then resumes. |
+| `--consult "..." --tried "..." --observed "..."` | Asks the project's consultant route, then resumes with the advice. |
+
+New comments or description edits wake a held or handed-off issue for another turn, so answering an agent's question on the issue is enough.
 
 | Adapter | CLI | Typical login |
 |---|---|---|
@@ -50,7 +52,7 @@ Each turn, the agent gets the issue text, a fresh clone of the repository on bra
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.4.0 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.5.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -69,9 +71,9 @@ Install the agent CLIs you intend to use and sign them in. [The adapter guide](d
 install -Dm600 examples/backlog.toml ~/.config/halfwild/config.toml
 ```
 
-Set the repository names, token environment variables and model names for your accounts. HalfWild's own token only needs to read issues and clone. Agents run in your environment as you, so give each one the permissions and credentials its work needs through its own configuration or the `args` setting. Run `halfwild doctor` to check connections and CLIs, then `halfwild serve`. `halfwild status --table` summarizes every tracked issue. A [systemd user unit](examples/halfwild.service) is included.
+Set the repository names, tokens and model names for your accounts. HalfWild's own token only needs to read issues and clone; give it as an environment variable (`token_env`) or a command such as a secret-manager lookup (`token_command`). Either way it is removed from the agents' environment. Agents run in your environment as you, so give each one the permissions and credentials its work needs through its own configuration or the `args` setting. Run `halfwild doctor` to check connections and CLIs, then `halfwild serve`. `halfwild status --table` summarizes every tracked issue, and `halfwild pause PROJECT` stops new turns for a project. Set `notify` to a command (such as the [Telegram example](examples/notify-telegram.sh)) or `notify_url` to a webhook to hear about held issues, uncertain runs and login holds. A [systemd user unit](examples/halfwild.service) is included.
 
-Label an issue `halfwild`. A lower numeric priority such as `priority:1` runs first. Use `Depends on: #17` to wait for another issue in the same repository.
+Label an issue `halfwild`. A lower numeric priority such as `priority:1` runs first. Use `Depends on: #17` to wait for another issue in the same repository, `reasoning:high` to change the reasoning level for one issue and `halfwild:blocked` to hold it.
 
 ## Routes and advice
 
@@ -90,9 +92,9 @@ model = "claude-haiku-5-5"
 auth = "consulting-subscription"
 ```
 
-An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults. Each project lists the profiles it permits. An explicitly rejected model or an exhausted subscription can fall back to the next permitted route, and other work continues. When acceptance is uncertain, HalfWild retains the original execution for reconciliation instead of starting a second one. A fallback to a profile declared as billable API authentication requires an additional operator setting.
+An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults; changing it on an idle issue moves the issue to that route with a fresh conversation. A profile may set `reasoning` (`low`, `medium`, `high` or `xhigh`); without it each CLI uses its own default. Each project lists the profiles it permits. An explicitly rejected model or an exhausted subscription can fall back to the next permitted route, and other work continues. When acceptance is uncertain, HalfWild retains the original execution for reconciliation instead of starting a second one. A fallback to a profile declared as billable API authentication requires an additional operator setting.
 
-Consultation is optional. The service example sets `consultants = ["second", "patch"]`. A worker can ask for advice with its question, what it tried and what it observed. HalfWild saves the discussion with the issue and returns the advice on the worker's next turn. A waiting issue releases its slot.
+Consultation is optional. The service example sets `consultants = ["second", "patch"]`. A worker can ask for advice with its question, what it tried and what it observed, and follow up with the same consultant. HalfWild saves the discussion with the issue and returns the advice on the worker's next turn. `max_consultations` (default 3) and `consultation_exchanges` (default 3) bound it per issue. A waiting issue releases its slot.
 
 `halfwild status` shows active work and waits. `halfwild explain service 17` includes the chosen route and every run. See the [recovery guide](docs/recovery.md) for uncertain outcomes and operator commands.
 

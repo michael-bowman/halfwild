@@ -1,6 +1,6 @@
 # Coding agent profiles
 
-All five adapters drive a noninteractive CLI. For each turn HalfWild clones the project into `runs/RUN/work`, checks out `halfwild/N` and starts the CLI there with the assignment: the issue text, any checkpoint and the short status protocol. The agent then does whatever the issue asks. HalfWild does not restrict its tools, inspect its changes, run tests or publish anything for it.
+All five adapters drive a noninteractive CLI. The first turn on an issue clones the project into `workspaces/PROJECT/N` on branch `halfwild/N`; later turns reuse that clone and resume the agent's conversation. The assignment holds the issue text, any checkpoint, the turn deadline and how to report status with `halfwild report`. The agent's environment includes `HALFWILD_RUN`, `HALFWILD_RUN_DIR`, `HALFWILD_PROJECT` and `HALFWILD_ISSUE`. The agent then does whatever the issue asks. HalfWild does not restrict its tools, inspect its changes, run tests or publish anything for it.
 
 Agents run as the operator's user, in the environment HalfWild itself runs in. Whatever that environment can reach (Git credentials, cloud CLIs, tokens in environment variables) the agent can use. Give an agent only the access you want it to have, through its login profile, its environment and its own permission settings.
 
@@ -13,15 +13,18 @@ Each agent entry accepts:
 | `model` | The exact model for legacy (unnamed) routes. Named profiles set it instead. |
 | `profile` | Optional directory used as the agent's `HOME`, for a separate subscription login. Without it the agent uses your own home and login. |
 | `env` | Extra environment variables for the agent. |
-| `timeout` | Seconds before a turn is stopped (default 3600). A stopped turn becomes uncertain because the agent may already have pushed. |
+| `timeout` | Seconds before a turn is stopped and queued to resume (default 3600). |
+| `grace` | Seconds processes the agent left running get before they are stopped (default 10). |
+| `reasoning` | `low`, `medium`, `high` or `xhigh`; unset uses the CLI's default. Profiles can set it too, and a `reasoning:LEVEL` issue label overrides both. |
+| `fast` | `true` for the CLI's fast mode (Codex only). |
 
 | Adapter | Headless invocation | Typical permission `args` |
 |---|---|---|
-| codex | `codex exec --json -m MODEL ARGS -` (request on stdin) | `["--dangerously-bypass-approvals-and-sandbox"]`, or `["-s", "workspace-write"]` for a narrower sandbox |
-| claude | `claude -p --session-id RUN --model MODEL --output-format stream-json --verbose ARGS` (request on stdin) | `["--dangerously-skip-permissions"]`, or `["--permission-mode", "acceptEdits"]` plus allowed tools |
-| opencode | `opencode run --standalone --format json -m MODEL ARGS --file runs/RUN/request.txt` | OpenCode's own `permission` configuration |
-| openclaw | `openclaw --profile halfwild agent --local --agent main --model MODEL --session-id RUN --json ARGS --message-file runs/RUN/request.txt` | The `halfwild` OpenClaw profile's tool settings |
-| antigravity | `agy --output-format stream-json --model MODEL ARGS -p -` (request on stdin) | `["--dangerously-skip-permissions"]` |
+| codex | `codex exec --json -m MODEL ARGS -`, or `codex exec resume ... THREAD -` (request on stdin; reasoning via `model_reasoning_effort`) | `["--dangerously-bypass-approvals-and-sandbox"]`, or `["-s", "workspace-write"]` for a narrower sandbox |
+| claude | `claude -p --session-id ID` or `--resume ID`, `--model MODEL [--effort LEVEL] --output-format stream-json --verbose ARGS` (request on stdin) | `["--dangerously-skip-permissions"]`, or `["--permission-mode", "acceptEdits"]` plus allowed tools |
+| opencode | `opencode run --standalone --format json -m MODEL[#LEVEL] [--session ID] ARGS --file runs/RUN/request.txt` | OpenCode's own `permission` configuration |
+| openclaw | `openclaw --profile halfwild agent --local --agent main --model MODEL --session-id ID [--thinking LEVEL] --json ARGS --message-file runs/RUN/request.txt` | The `halfwild` OpenClaw profile's tool settings |
+| antigravity | `agy --output-format stream-json --model MODEL [--effort LEVEL] [--conversation ID] ARGS -p -` (request on stdin) | `["--dangerously-skip-permissions"]` |
 
 For example:
 
@@ -36,7 +39,7 @@ Agents also read their own configuration as usual, such as `AGENTS.md`, `CLAUDE.
 
 ## Git and the tracker
 
-HalfWild clones with the project's `token_env` token over HTTPS and does not store it in the clone. The agent pushes, opens reviews and comments with its own credentials, for example the operator's Git credential helper, `gh`/`glab` logins or a token in its environment. HalfWild's token only needs to read issues and clone.
+HalfWild clones with the project's token over HTTPS and does not store it in the clone. The token comes from the environment variable named by `token_env`, or from the output of `token_command` (for example a secret-manager lookup), cached for an hour and refreshed on 401/403. The `token_env` variable is removed from agents' environment unless the project sets `share_token = true`. The agent pushes, opens reviews and comments with its own credentials, for example the operator's Git credential helper, `gh`/`glab` logins or a token in its environment. HalfWild's token only needs to read issues and clone.
 
 The built-in trackers target github.com and gitlab.com by default. Set `host` on a project for a self-hosted GitLab (`host = "gitlab.example.edu"`, API at `/api/v4`) or GitHub Enterprise Server (`host = "github.example.com"`, API at `/api/v3`). A project's tracker, host and repository form its permanent identity.
 

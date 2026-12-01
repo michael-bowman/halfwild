@@ -8,13 +8,19 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
 from .routes import Rejected
+
+
+class NotStarted(RuntimeError):
+    """The CLI failed before accepting the turn, so no agent work happened."""
 
 
 class InvalidReply(ValueError):
@@ -59,42 +65,63 @@ def parse_reply(text):
 
 def prompt(job):
     """Assignment text. The issue is the work; HalfWild adds only logistics."""
+    report = job.get("report", "halfwild report")
     lines = [
         f"HalfWild assigned you issue #{job['number']} in {job['repo']}: {job['title']}",
         "",
-        f"Your working directory is a fresh clone of {job['repo']} on branch "
-        f"{job['branch']} (based on {job['base']}, or continuing that branch if it "
-        "already existed). Do whatever the issue asks, with your own tools and access. "
-        "You own the work end to end, including commits, pushes, reviews, comments and "
-        "closing the issue. HalfWild only schedules work: it does not inspect, test or "
-        "publish anything you do. The issue counts as finished when it is closed on the tracker.",
+        f"Your working directory is this issue's own clone of {job['repo']} on branch "
+        f"{job['branch']} (based on {job['base']}). It persists between your turns, so "
+        "uncommitted work is still here next time. Do whatever the issue asks, with your "
+        "own tools and access. You own the work end to end, including commits, pushes, "
+        "reviews, comments and closing the issue. HalfWild only schedules work: it does not "
+        "inspect, test or publish anything you do. The issue counts as finished when it is "
+        "closed on the tracker.",
+    ]
+    if job.get("instructions"):
+        lines += ["", f"Before starting, read the project instructions: {job['instructions']}"]
+    if job.get("woken"):
+        lines += ["", "You were woken because the issue has new comments or edits since your last turn. Read them first."]
+    if job.get("deadline"):
+        lines += [
+            "",
+            f"This turn ends at {job['deadline']}. If the file {job.get('stop_file', 'stop-requested')} "
+            "appears, report a checkpoint and stop. Anything still running when the turn ends is "
+            "stopped; start long-lived services outside this turn.",
+        ]
+    lines += [
         "",
-        "End your final message with exactly one JSON object for the scheduler:",
-        '  {"status":"done"}  your part is finished (the issue is closed, or a review is waiting on people)',
-        '  {"status":"continue","checkpoint":"..."}  you want another turn; the checkpoint is passed back to you',
-        '  {"status":"blocked","reason":"..."}  you need the owner; explain on the issue yourself as well',
-        '  {"depends_on":[N],"reason":"..."}  wait until tracker issue #N is closed, then resume',
+        "Tell the scheduler where things stand with the report command, at any point during "
+        "the turn (the last report wins):",
+        f"  {report} --status done              your part is finished (issue closed, or a review is waiting on people)",
+        f"  {report} --status continue --checkpoint \"...\"   you want another turn; the checkpoint is passed back to you",
+        f"  {report} --status blocked --reason \"...\"        you need the owner; explain on the issue yourself as well",
+        f"  {report} --depends-on N --reason \"...\"          wait until tracker issue #N is closed, then resume",
     ]
     if job.get("ladder"):
         lines.append(
-            '  {"consult":{"question":"...","tried":"...","observed":"..."}}  ask a technical consultant'
+            f"  {report} --consult \"question\" --tried \"...\" --observed \"...\" [--follow-up]   ask a technical consultant"
         )
+    lines.append(
+        'If you cannot run it, end your final message with the same as JSON, e.g. {"status":"continue","checkpoint":"..."}.'
+    )
     if job.get("checkpoint"):
         lines += ["", "Your checkpoint from the previous turn:", job["checkpoint"]]
     if job.get("closed_dependencies"):
         lines += ["", "These dependencies are now closed: " + ", ".join(f"#{n}" for n in job["closed_dependencies"])]
     if job.get("history"):
-        lines += ["", "Earlier consultations for this issue:", json.dumps(job["history"], ensure_ascii=False)]
+        lines += ["", "Consultations for this issue so far:", json.dumps(job["history"], ensure_ascii=False)]
     lines += ["", "Issue description:", job.get("description") or "(empty)"]
     return "\n".join(lines)
 
 
 def consultant_prompt(job):
+    report = job.get("report", "halfwild report")
     return "\n".join([
         f"A coding agent working on issue #{job['number']} in {job['repo']} ({job['title']}) "
-        "asked for technical advice. Your working directory is a clone of the repository for reference.",
-        "Answer the latest question. End your final message with one JSON object: "
-        '{"advice":"specific actionable advice"}.',
+        "asked for technical advice. Your working directory is that issue's clone, for reference.",
+        "Answer the latest question in the history. Then record your advice with "
+        f'{report} --advice "specific actionable advice", or end your final message with '
+        '{"advice":"..."}.',
         "",
         "Consultation history (latest question last):",
         json.dumps(job.get("history", []), ensure_ascii=False),
@@ -104,26 +131,54 @@ def consultant_prompt(job):
     ])
 
 
-def invocation(kind, cfg, model, rid, request_file):
+REASONING = ("low", "medium", "high", "xhigh")
+REASONING_SUPPORT = {
+    "codex": REASONING,
+    "claude": REASONING,
+    "opencode": REASONING,
+    "antigravity": REASONING,
+    "openclaw": ("low", "medium", "high"),
+}
+FAST_SUPPORT = ("codex",)
+
+
+def check_settings(kind, reasoning=None, fast=False):
+    """Refuse settings an adapter cannot honour rather than silently ignoring them."""
+    if reasoning and reasoning not in REASONING_SUPPORT.get(kind, ()):
+        raise ValueError(f"{kind} does not support reasoning level {reasoning!r}")
+    if fast and kind not in FAST_SUPPORT:
+        raise ValueError(f"{kind} has no fast mode")
+
+
+def invocation(kind, cfg, model, rid, request_file, *, session=None, reasoning=None, fast=False):
     """Headless command line for one turn. ``args`` are the operator's own flags,
     for example the agent's permission settings; HalfWild adds none of its own."""
+    check_settings(kind, reasoning, fast)
     exe = list(cfg.get("command", [kind]))
     extra = list(cfg.get("args", []))
     if kind == "codex":
-        return exe + ["exec", "--json", "-m", model] + extra + ["-"]
+        tuning = (["-c", f'model_reasoning_effort="{reasoning}"'] if reasoning else []) + (
+            ["-c", 'service_tier="fast"'] if fast else []
+        )
+        if session:
+            return exe + ["exec", "resume", "--json", "-m", model] + tuning + extra + [session, "-"]
+        return exe + ["exec", "--json", "-m", model] + tuning + extra + ["-"]
     if kind == "claude":
         return exe + [
             "-p",
-            "--session-id",
-            rid,
+            *(["--resume", session] if session else ["--session-id", rid]),
             "--model",
             model,
+            *(["--effort", reasoning] if reasoning else []),
             "--output-format",
             "stream-json",
             "--verbose",
         ] + extra
     if kind == "opencode":
-        return exe + ["run", "--standalone", "--format", "json", "-m", model] + extra + [
+        chosen = f"{model}#{reasoning}" if reasoning and "#" not in model else model
+        return exe + ["run", "--standalone", "--format", "json", "-m", chosen] + (
+            ["--session", session] if session else []
+        ) + extra + [
             "--file",
             str(request_file),
             "Carry out the HalfWild assignment in the attached file.",
@@ -139,13 +194,38 @@ def invocation(kind, cfg, model, rid, request_file):
             "--model",
             model,
             "--session-id",
-            rid,
+            session or rid,
+            *(["--thinking", reasoning] if reasoning else []),
             "--json",
         ] + extra + ["--message-file", str(request_file)]
     if kind == "antigravity":
         # Antigravity CLI reads the prompt from stdin with "-p -".
-        return exe + ["--output-format", "stream-json", "--model", model] + extra + ["-p", "-"]
+        return exe + ["--output-format", "stream-json", "--model", model] + (
+            ["--effort", reasoning] if reasoning else []
+        ) + (["--conversation", session] if session else []) + extra + ["-p", "-"]
     raise ValueError("unsupported agent")
+
+
+def session_id(kind, lines, rid, resumed=None):
+    """The agent's own conversation identity, for resuming on the next turn."""
+    if kind in ("claude", "openclaw"):
+        return resumed or rid
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if kind == "codex" and event.get("type") == "thread.started" and event.get("thread_id"):
+            return event["thread_id"]
+        if kind == "antigravity" and event.get("conversation_id"):
+            return event["conversation_id"]
+        if kind == "opencode":
+            found = event.get("sessionID") or (event.get("part") or {}).get("sessionID")
+            if found:
+                return found
+    return resumed
 
 
 # Adapters that receive the request on stdin rather than as an attached file.
@@ -386,23 +466,140 @@ def observed_models(kind, lines):
     )
 
 
-def environment(cfg):
+def environment(cfg, strip=(), extra=None):
     """The operator's environment, with the login profile as HOME if one is set."""
     env = dict(os.environ)
+    for name in strip:
+        env.pop(name, None)
     if cfg.get("profile"):
         profile = Path(cfg["profile"]).expanduser()
         if not profile.is_dir():
             raise Rejected("configured login profile unavailable")
         env["HOME"] = str(profile.resolve())
     env.update({k: str(v) for k, v in cfg.get("env", {}).items()})
+    env.update(extra or {})
     return env
 
 
-def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
-    """Run one agent turn in ``work`` and return its parsed status object."""
-    run = work.parent
-    request_file = run / "request.txt"
+# Process custody. The worker becomes a child subreaper, so anything the agent
+# starts, even double-forked daemons, is reparented to the worker rather than
+# PID 1 and can be found and stopped when the turn ends. Works in containers.
+PR_SET_CHILD_SUBREAPER = 36
+
+
+def become_subreaper():
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def descendants(root_pid=None):
+    """PIDs whose parent chain leads to ``root_pid`` (default: this process)."""
+    root_pid = root_pid or os.getpid()
+    parents = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if fields[0] != "Z":
+            parents[int(entry.name)] = int(fields[1])
+    found, frontier = set(), {root_pid}
+    while frontier:
+        frontier = {pid for pid, parent in parents.items() if parent in frontier} - found
+        found |= frontier
+    return sorted(found)
+
+
+def reap():
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+
+
+def stop_processes(pids, grace):
+    """Wait up to ``grace`` seconds, then TERM, then KILL whatever remains."""
+    deadline = time.monotonic() + grace
+    while pids and time.monotonic() < deadline:
+        reap()
+        pids = [p for p in pids if p in descendants()]
+        if pids:
+            time.sleep(0.2)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        end = time.monotonic() + 5
+        while pids and time.monotonic() < end:
+            reap()
+            pids = [p for p in pids if p in descendants()]
+            if pids:
+                time.sleep(0.1)
+    reap()
+
+
+def kill_tree(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    for pid in descendants():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+class Turn(dict):
+    """Outcome of one agent turn: reply, session, timed_out, survivors."""
+
+
+def read_status(run_dir):
+    path = Path(run_dir) / "status.json"
+    if not path.exists():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def run_agent(
+    kind,
+    cfg,
+    model,
+    rid,
+    work,
+    request,
+    ack,
+    before_launch,
+    *,
+    run_dir=None,
+    session=None,
+    reasoning=None,
+    fast=False,
+    strip_env=(),
+    extra_env=None,
+):
+    """Run one agent turn in ``work`` and return a Turn."""
+    run_dir = Path(run_dir or work.parent)
+    request_file = run_dir / "request.txt"
     request_file.write_text(request, encoding="utf-8")
+    limit = cfg.get("timeout", 3600)
+    warn_at = max(0, limit - min(300, limit * 0.1))
     with ExitStack() as stack:
         if cfg.get("exclusive_profile") is True and cfg.get("profile"):
             # Some CLIs rotate refresh tokens; one turn at a time per profile.
@@ -412,85 +609,158 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Rejected("dedicated authentication profile busy", 5) from None
-        env = environment(cfg)
-        args = invocation(kind, cfg, model, rid, request_file)
-        with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
-            inp.write(request.encode() if kind in STDIN_ADAPTERS else b"")
-            inp.seek(0)
-            before_launch()
-            with subprocess.Popen(
-                args,
-                cwd=work,
-                env=env,
-                stdin=inp,
-                stdout=subprocess.PIPE,
-                stderr=err,
-                text=True,
-            ) as proc:
-                limit = cfg.get("timeout", 3600)
-                expired = threading.Event()
-
-                def expire():
-                    if proc.poll() is None:
-                        expired.set()
-                        proc.kill()
-
-                timeout = threading.Timer(limit, expire)
-                timeout.daemon = True
-                timeout.start()
-                lines = []
-                size = 0
-                accepted = False
-                with (run / "agent.log").open("w", encoding="utf-8") as log:
-                    for line in proc.stdout:
-                        log.write(line)
-                        size += len(line)
-                        if size <= 4_000_000:
-                            lines.append(line)
-                        if not accepted:
-                            try:
-                                event = json.loads(line)
-                            except ValueError:
-                                continue
-                            if acknowledged(event):
-                                ack()
-                                accepted = True
-                code = proc.wait()
-                timeout.cancel()
-            if expired.is_set():
-                raise RuntimeError(f"{kind} exceeded the {limit}s agent timeout")
-            route_error(lines)
-            if code:
-                err.seek(0)
-                msg = (err.read(65536).decode(errors="replace") + " " + "".join(lines)[-4096:]).lower()
-                category = next(
-                    (
-                        s
-                        for s in (
-                            "unauthorized",
-                            "not logged in",
-                            "model not found",
-                            "rate limit",
-                            "unknown model",
-                            "unknown option",
-                            "permission denied",
-                            "not found",
-                            "auth",
-                            "unrecognized",
-                            "missing",
-                        )
-                        if s in msg
-                    ),
-                    "CLI failure",
-                )
-                raise RuntimeError(f"{kind} exit {code}: {category}")
-        evidence = {
-            "adapter": kind,
-            "requested_model": model,
-            "reported_models": observed_models(kind, lines),
+        env = environment(cfg, strip_env, extra_env)
+        become_subreaper()
+        attempt = session
+        while True:
+            outcome = launch(
+                kind, cfg, model, rid, work, request, request_file, run_dir, env, attempt,
+                reasoning, fast, limit, warn_at, ack, before_launch,
+            )
+            if attempt and not outcome["accepted"] and outcome["code"] and not outcome["timed_out"]:
+                # The saved conversation could not be resumed; start fresh.
+                attempt = None
+                (run_dir / "resume-failed.txt").write_text(outcome["stderr"][-4000:], encoding="utf-8")
+                continue
+            break
+    lines, code = outcome["lines"], outcome["code"]
+    turn = Turn(
+        session=session_id(kind, lines, rid, attempt),
+        timed_out=outcome["timed_out"],
+        survivors=outcome["survivors"],
+        resumed=bool(attempt),
+    )
+    (run_dir / "native-route.json").write_text(
+        json.dumps(
+            {
+                "adapter": kind,
+                "requested_model": model,
+                "reasoning": reasoning,
+                "fast": fast,
+                "resumed": bool(attempt),
+                "reported_models": observed_models(kind, lines),
+            }
+        )
+    )
+    reported = read_status(run_dir)
+    if outcome["timed_out"]:
+        turn["reply"] = reported or {
+            "status": "continue",
+            "checkpoint": f"The previous turn was stopped at its {limit}s deadline before reporting.",
         }
-        (run / "native-route.json").write_text(json.dumps(evidence))
-        reply = decode(kind, lines)
-        if not accepted:
-            ack()
-        return parse_reply(reply)
+        return turn
+    route_error(lines)
+    if code:
+        if not outcome["accepted"]:
+            raise NotStarted(f"{kind} exit {code} before accepting the turn: {category(outcome)}")
+        turn["reply"] = reported or {
+            "status": "continue",
+            "checkpoint": f"The previous turn ended with {kind} exit {code} ({category(outcome)}).",
+        }
+        return turn
+    if reported:
+        turn["reply"] = reported
+        return turn
+    reply = decode(kind, lines)
+    if not outcome["accepted"]:
+        ack()
+    turn["reply"] = parse_reply(reply)
+    return turn
+
+
+def category(outcome):
+    msg = (outcome["stderr"] + " " + "".join(outcome["lines"])[-4096:]).lower()
+    return next(
+        (
+            s
+            for s in (
+                "unauthorized",
+                "not logged in",
+                "model not found",
+                "rate limit",
+                "unknown model",
+                "unknown option",
+                "permission denied",
+                "not found",
+                "auth",
+                "unrecognized",
+                "missing",
+            )
+            if s in msg
+        ),
+        "CLI failure",
+    )
+
+
+def launch(kind, cfg, model, rid, work, request, request_file, run_dir, env, session,
+           reasoning, fast, limit, warn_at, ack, before_launch):
+    args = invocation(kind, cfg, model, rid, request_file, session=session, reasoning=reasoning, fast=fast)
+    stop_file = run_dir / "stop-requested"
+    with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
+        inp.write(request.encode() if kind in STDIN_ADAPTERS else b"")
+        inp.seek(0)
+        before_launch()
+        with subprocess.Popen(
+            args,
+            cwd=work,
+            env=env,
+            stdin=inp,
+            stdout=subprocess.PIPE,
+            stderr=err,
+            text=True,
+            start_new_session=True,
+        ) as proc:
+            expired = threading.Event()
+
+            def warn():
+                if proc.poll() is None:
+                    stop_file.write_text(json.dumps({"at": time.time(), "deadline_seconds": limit}))
+
+            def expire():
+                if proc.poll() is None:
+                    expired.set()
+                    kill_tree(proc)
+
+            timers = [threading.Timer(warn_at, warn), threading.Timer(limit, expire)]
+            for t in timers:
+                t.daemon = True
+                t.start()
+            lines = []
+            state = {"accepted": False}
+            log = (run_dir / "agent.log").open("a", encoding="utf-8")
+
+            def read():
+                size = 0
+                for line in proc.stdout:
+                    log.write(line)
+                    size += len(line)
+                    if size <= 4_000_000:
+                        lines.append(line)
+                    if not state["accepted"]:
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if acknowledged(event):
+                            ack()
+                            state["accepted"] = True
+
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            code = proc.wait()
+            for t in timers:
+                t.cancel()
+            # A background process can keep the output pipe open after the CLI exits.
+            reader.join(2)
+            survivors = descendants()
+            if survivors:
+                log.write(json.dumps({"halfwild": "stopping processes left running", "pids": survivors}) + "\n")
+                log.flush()
+                stop_processes(survivors, cfg.get("grace", 10))
+            reader.join(10)
+            log.close()
+            accepted = state["accepted"]
+        err.seek(0)
+        stderr = err.read(65536).decode(errors="replace")
+    return dict(lines=lines, code=code, accepted=accepted, timed_out=expired.is_set(),
+                survivors=survivors, stderr=stderr)
