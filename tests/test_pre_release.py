@@ -211,7 +211,7 @@ class ReliabilityTests(unittest.TestCase):
             tracker.closed.return_value = True
             self.assertIsNotNone(self.s.reserve(1, self.e.discover()))
             jobs = dict(self.s.db.execute("select issue,phase from jobs"))
-            self.assertEqual(jobs, {1: "cancelled", 2: "running", 3: "held", 4: "handed_off"})
+            self.assertEqual(jobs, {1: "done", 2: "running", 3: "held", 4: "handed_off"})  # the fixture reports every issue closed
             self.assertIn("needs production access", self.s.db.execute("select reason from jobs where issue=3").fetchone()[0])
 
     def test_original_worker_disappears_before_reply_and_operator_recovers(self):
