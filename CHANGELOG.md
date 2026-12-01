@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0
+
+HalfWild is now a dispatcher only. It selects issues, respects dependencies, chooses the agent, model and login, and watches the tracker. The agent does the work, with its own tools and access, and the tracker decides when an issue is finished.
+
+### Changed
+- Agents run in the operator's environment, in a fresh clone on branch `halfwild/N` (continuing the branch if it exists), and do whatever the issue asks: commits, pushes, reviews, comments and closing the issue.
+- An agent ends each turn with a status: `done`, `continue` (with a checkpoint), `blocked`, a dependency or a consultation request. HalfWild reads nothing else.
+- An issue is `done` when it is closed on the tracker. A reopened or relabelled issue is picked up again.
+- Permission flags are the operator's: the new per-agent `args` setting is passed straight to the CLI, and HalfWild adds none of its own.
+- The default agent timeout is now 3600 seconds. `halfwild doctor` checks git, tracker access and that each CLI starts.
+- The tracker client is read-only. HalfWild's token only needs to read issues and clone.
+
+### Added
+- `max_turns` per project (default 5) bounds consecutive `continue` turns.
+- `halfwild requeue PROJECT ISSUE --reason ...` gives a held, handed-off or failed issue another turn.
+- `exclusive = true` on an authentication profile serializes turns for CLIs that rotate refresh tokens.
+- Each run keeps the assignment (`request.txt`) and the agent's full output (`agent.log`).
+
+### Removed
+- The edit contract, source-context packing and HalfWild's own test runs (`context`, `editable`, `test`, `test_timeout`, `max_attempts`).
+- HalfWild's branches, reviews, notes, automatic merging and issue closure (`auto_merge`, `min_approvals`, `required_checks`).
+- The bubblewrap sandbox and agent `mounts`.
+
+### Upgrading
+Remove the settings listed above; the controller reports any that remain. Jobs left in `publishing` or `merging` are held for the operator, and `review` jobs become `handed_off`. See [docs/recovery.md](docs/recovery.md#upgrading-from-03).
+
 ## 0.3.1
 
 ### Fixed

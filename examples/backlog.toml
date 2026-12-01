@@ -1,3 +1,5 @@
+# Two projects, two subscription logins, fallbacks and a consultant ladder.
+# HalfWild only schedules: each agent does the issue's work with its own access.
 slots = 2
 consultant_slots = 1
 interval = 30
@@ -10,10 +12,6 @@ token_env = "HALFWILD_GITHUB_TOKEN"
 base = "main"
 enabled_profiles = ["patch", "second"]
 default_profile = "second"
-auto_merge = false
-context = ["src/*.py", "tests/*.py"]
-editable = ["src/*.py"]
-test = ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"]
 
 [projects.service]
 tracker = "gitlab"
@@ -22,11 +20,7 @@ token_env = "HALFWILD_GITLAB_TOKEN"
 base = "main"
 enabled_profiles = ["patch", "second"]
 consultants = ["second", "patch"]
-auto_merge = true
-required_checks = ["verify"]
-context = ["src/*.py", "tests/*.py"]
-editable = ["src/*.py"]
-test = ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"]
+max_turns = 8
 
 [profiles.patch]
 adapter = "codex"
@@ -39,6 +33,7 @@ adapter = "claude"
 model = "claude-haiku-5-5"
 auth = "consulting-subscription"
 
+# A login profile is the HOME directory the agent runs with.
 [auth_profiles.coding-subscription]
 method = "subscription"
 profile = "~/.config/halfwild/profiles/codex"
@@ -46,18 +41,15 @@ profile = "~/.config/halfwild/profiles/codex"
 [auth_profiles.consulting-subscription]
 method = "subscription"
 profile = "~/.config/halfwild/profiles/claude"
-persist_claude_login = true
+exclusive = true
 
+# Permissions are the operator's choice, passed straight to each CLI.
 [agents.codex]
-command = ["/opt/codex/bin/codex"]
-model = "gpt-5.6-luna"
-profile = "~/.config/halfwild/profiles/codex"
-[agents.codex.mounts]
-"/opt/codex" = "~/.local/share/halfwild/codex"
+command = ["codex"]
+args = ["--dangerously-bypass-approvals-and-sandbox"]
+timeout = 3600
 
 [agents.claude]
-command = ["/opt/bin/claude"]
-model = "claude-haiku-5-5"
-profile = "~/.config/halfwild/profiles/claude"
-[agents.claude.mounts]
-"/opt/bin/claude" = "~/.local/bin/claude"
+command = ["claude"]
+args = ["--dangerously-skip-permissions"]
+timeout = 3600

@@ -1,8 +1,7 @@
-"""Operator-owned checkouts. No tracker secrets enter the verifier or agent sandbox."""
+"""Workspace preparation. Tracker credentials are used for the clone and not stored in it."""
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,10 +14,6 @@ def git(repo, *args, tracker=None):
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_AUTHOR_NAME": "HalfWild",
-        "GIT_AUTHOR_EMAIL": "halfwild@localhost",
-        "GIT_COMMITTER_NAME": "HalfWild",
-        "GIT_COMMITTER_EMAIL": "halfwild@localhost",
     }
     opts = [
         "-c",
@@ -45,7 +40,7 @@ def git(repo, *args, tracker=None):
     cmd = ["git", *opts]
     if repo is not None:
         cmd += ["-C", str(repo)]
-    p = subprocess.run([*cmd, *args], env=env, capture_output=True, timeout=120)
+    p = subprocess.run([*cmd, *args], env=env, capture_output=True, timeout=600)
     if p.returncode:
         raise RuntimeError("git " + args[0] + " failed" + diagnostic(p.stderr))
     return p.stdout.decode().strip()
@@ -64,50 +59,22 @@ def diagnostic(stderr):
     return ": " + line[:200]
 
 
-def subject(issue, title):
-    """One-line summary for commits and reviews, e.g. 'Fix #17: Handle empty input'."""
-    title = " ".join(str(title or "").split())
-    text = f"Fix #{issue}" + (f": {title}" if title else "")
-    return text if len(text) <= 100 else text[:97].rstrip() + "..."
-
-
-def checkout(run, tracker, base):
-    repo = run / "checkout"
-    work = run / "work"
+def prepare(work, tracker, base, branch):
+    """Clone the project and check out the issue branch, continuing it if it exists."""
     git(
         None,
         "clone",
-        "--single-branch",
         "--branch",
         base,
         "https://" + tracker.host + "/" + tracker.repo + ".git",
-        str(repo),
+        str(work),
         tracker=tracker,
     )
-    materialize(repo, work)
-    return git(repo, "rev-parse", "HEAD")
-
-
-def materialize(repo, work):
-    work.mkdir()
-    for rel in git(repo, "-c", "core.quotepath=false", "ls-files", "-z").split("\0"):
-        if not rel:
-            continue
-        source = repo / rel
-        if source.is_symlink() or not source.is_file():
-            raise ValueError("symlink or submodule requires operator review")
-        dest = work / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, dest)
-
-
-def commit(run, edits, issue, title=""):
-    repo = run / "checkout"
-    for path in edits:
-        shutil.copyfile(run / "work" / path, repo / path)
-    git(repo, "add", "--", *edits)
-    git(repo, "commit", "-m", subject(issue, title))
-    return git(repo, "rev-parse", "HEAD")
+    if git(work, "branch", "-r", "--list", "origin/" + branch):
+        git(work, "checkout", "-q", "-B", branch, "origin/" + branch)
+    else:
+        git(work, "checkout", "-q", "-b", branch)
+    return git(work, "rev-parse", "HEAD")
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["credential", "get"]:

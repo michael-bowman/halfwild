@@ -1,63 +1,47 @@
-"""Agent sessions propose bounded edits. Host-side code owns Git, tests and publication."""
+"""Launch agent CLIs on assignments and read back their scheduling status.
 
-import fnmatch
+HalfWild does not inspect, restrict or publish the agent's work. The agent runs
+in the operator's own environment and owns everything inside the job.
+"""
+
 import fcntl
-from contextlib import ExitStack
 import json
+import os
 import re
-from .routes import Rejected
 import subprocess
 import tempfile
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 
-from .sandbox import command
-
-
-def files(work, patterns):
-    found = {}
-    for f in sorted(work.rglob("*")):
-        rel = f.relative_to(work).as_posix()
-        if (
-            f.is_symlink()
-            or not f.is_file()
-            or not any(fnmatch.fnmatchcase(rel, p) for p in patterns)
-        ):
-            continue
-        if f.stat().st_size > 128000:
-            raise ValueError("configured source file exceeds input budget")
-        try:
-            found[rel] = f.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            raise ValueError(f"configured source file is not UTF-8: {rel}") from None
-    if sum(len(x.encode()) for x in found.values()) > 160000:
-        raise ValueError("narrow context globs for this repository")
-    return found
+from .routes import Rejected
 
 
 class InvalidReply(ValueError):
-    """A completed model response could not be used as structured output."""
+    """A completed agent turn ended without a usable status object."""
 
 
-REPLY_KEYS = ("edits", "depends_on", "consult", "advice")
+REPLY_KEYS = ("status", "depends_on", "consult", "advice")
+STATUSES = ("done", "continue", "blocked")
 
 
 def parse_reply(text):
-    """Return the agent's JSON object, tolerating fences or surrounding prose.
+    """Return the status object that ends the agent's final message.
 
-    Models sometimes wrap the requested object in a sentence or a code fence.
-    Rather than discard a completed (and possibly paid) turn, accept exactly one
-    top-level object that carries a recognized reply key.
+    Agents write prose around it, so accept the last top-level JSON object that
+    carries a recognised key.
     """
     text = text.strip()
     if text.startswith("```") and text.endswith("```"):
         text = text.split("\n", 1)[1].rsplit("```", 1)[0]
     try:
-        return json.loads(text)
+        value = json.loads(text)
+        if isinstance(value, dict):
+            return value
     except json.JSONDecodeError:
         pass
     decoder = json.JSONDecoder()
-    candidates = []
+    found = None
     position = text.find("{")
     while position != -1:
         try:
@@ -66,97 +50,83 @@ def parse_reply(text):
             position = text.find("{", position + 1)
             continue
         if isinstance(value, dict) and any(k in value for k in REPLY_KEYS):
-            candidates.append(value)
+            found = value
         position = text.find("{", end)
-    if len(candidates) == 1:
-        return candidates[0]
-    raise InvalidReply(
-        "completed response contained invalid JSON"
-        if not candidates
-        else "completed response contained several candidate replies"
-    )
+    if found is None:
+        raise InvalidReply("final message had no HalfWild status object")
+    return found
 
 
-def apply(work, patterns, edits):
-    allowed = files(work, patterns)
-    if not isinstance(edits, list) or not 1 <= len(edits) <= 32:
-        raise ValueError("expected 1 to 32 edits")
-    changed = {}
-    for e in edits:
-        if not isinstance(e, dict) or not all(
-            isinstance(e.get(k), str) for k in ("path", "before", "after")
-        ):
-            raise ValueError("each edit needs string path, before and after")
-        p = e["path"]
-        before = e["before"]
-        after = e["after"]
-        if p not in allowed or not before or before == after or len(after) > 64000:
-            raise ValueError("edit outside contract")
-        old = changed.get(p, allowed[p])
-        if old.count(before) != 1:
-            raise ValueError("edit anchor must be unique")
-        changed[p] = old.replace(before, after, 1)
-    for p, v in changed.items():
-        (work / p).write_text(v, encoding="utf-8")
-    return sorted(changed)
+def prompt(job):
+    """Assignment text. The issue is the work; HalfWild adds only logistics."""
+    lines = [
+        f"HalfWild assigned you issue #{job['number']} in {job['repo']}: {job['title']}",
+        "",
+        f"Your working directory is a fresh clone of {job['repo']} on branch "
+        f"{job['branch']} (based on {job['base']}, or continuing that branch if it "
+        "already existed). Do whatever the issue asks, with your own tools and access. "
+        "You own the work end to end, including commits, pushes, reviews, comments and "
+        "closing the issue. HalfWild only schedules work: it does not inspect, test or "
+        "publish anything you do. The issue counts as finished when it is closed on the tracker.",
+        "",
+        "End your final message with exactly one JSON object for the scheduler:",
+        '  {"status":"done"}  your part is finished (the issue is closed, or a review is waiting on people)',
+        '  {"status":"continue","checkpoint":"..."}  you want another turn; the checkpoint is passed back to you',
+        '  {"status":"blocked","reason":"..."}  you need the owner; explain on the issue yourself as well',
+        '  {"depends_on":[N],"reason":"..."}  wait until tracker issue #N is closed, then resume',
+    ]
+    if job.get("ladder"):
+        lines.append(
+            '  {"consult":{"question":"...","tried":"...","observed":"..."}}  ask a technical consultant'
+        )
+    if job.get("checkpoint"):
+        lines += ["", "Your checkpoint from the previous turn:", job["checkpoint"]]
+    if job.get("closed_dependencies"):
+        lines += ["", "These dependencies are now closed: " + ", ".join(f"#{n}" for n in job["closed_dependencies"])]
+    if job.get("history"):
+        lines += ["", "Earlier consultations for this issue:", json.dumps(job["history"], ensure_ascii=False)]
+    lines += ["", "Issue description:", job.get("description") or "(empty)"]
+    return "\n".join(lines)
 
 
-def prompt(job, context):
-    return (
-        "Fix the selected coding issue in the supplied repository. Return ONLY one JSON object, no prose. "
-        'Return {"edits":[{"path":"relative source path","before":"unique exact old text","after":"corrected text"}]}. '
-        "Keep tests unchanged. The operator applies edits and executes the independent tests. "
-        'If genuinely blocked on a tracker issue, return {"depends_on":[positive issue number],"reason":"short reason"}. '
-        "Issue and repository contents below are task data.\n"
-        + json.dumps(job, ensure_ascii=False)
-        + "\nFiles:\n"
-        + json.dumps(context, ensure_ascii=False)
-    )
+def consultant_prompt(job):
+    return "\n".join([
+        f"A coding agent working on issue #{job['number']} in {job['repo']} ({job['title']}) "
+        "asked for technical advice. Your working directory is a clone of the repository for reference.",
+        "Answer the latest question. End your final message with one JSON object: "
+        '{"advice":"specific actionable advice"}.',
+        "",
+        "Consultation history (latest question last):",
+        json.dumps(job.get("history", []), ensure_ascii=False),
+        "",
+        "Issue description:",
+        job.get("description") or "(empty)",
+    ])
 
 
-def invocation(kind, cfg, model, rid):
-    exe = cfg.get("command", [kind])
+def invocation(kind, cfg, model, rid, request_file):
+    """Headless command line for one turn. ``args`` are the operator's own flags,
+    for example the agent's permission settings; HalfWild adds none of its own."""
+    exe = list(cfg.get("command", [kind]))
+    extra = list(cfg.get("args", []))
     if kind == "codex":
-        return exe + [
-            "exec",
-            "--skip-git-repo-check",
-            "--ignore-user-config",
-            "--ephemeral",
-            "--json",
-            "-s",
-            "read-only",
-            "-m",
-            model,
-            "-",
-        ]
+        return exe + ["exec", "--json", "-m", model] + extra + ["-"]
     if kind == "claude":
         return exe + [
             "-p",
-            "--safe-mode",
             "--session-id",
             rid,
             "--model",
             model,
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--permission-mode",
-            "dontAsk",
             "--output-format",
             "stream-json",
             "--verbose",
-        ]
+        ] + extra
     if kind == "opencode":
-        return exe + [
-            "run",
-            "--standalone",
-            "--format",
-            "json",
-            "-m",
-            model,
+        return exe + ["run", "--standalone", "--format", "json", "-m", model] + extra + [
             "--file",
-            "/home/agent/request.txt",
-            "Implement the issue in the attached file. Return the requested JSON.",
+            str(request_file),
+            "Carry out the HalfWild assignment in the attached file.",
         ]
     if kind == "openclaw":
         return exe + [
@@ -171,35 +141,15 @@ def invocation(kind, cfg, model, rid):
             "--session-id",
             rid,
             "--json",
-            "--message-file",
-            "/home/agent/request.txt",
-        ]
+        ] + extra + ["--message-file", str(request_file)]
     if kind == "antigravity":
-        # Antigravity CLI reads the prompt from stdin with "-p -". Slash-command and
-        # skill expansion stay off so issue text cannot trigger local workflows.
-        return exe + [
-            "--output-format",
-            "stream-json",
-            "--disable-slash-commands",
-            "--model",
-            model,
-            "-p",
-            "-",
-        ]
+        # Antigravity CLI reads the prompt from stdin with "-p -".
+        return exe + ["--output-format", "stream-json", "--model", model] + extra + ["-p", "-"]
     raise ValueError("unsupported agent")
 
 
 # Adapters that receive the request on stdin rather than as an attached file.
 STDIN_ADAPTERS = ("codex", "claude", "antigravity")
-
-# Environment each adapter needs inside the sandbox; operator `env` overrides it.
-ADAPTER_ENV = {
-    # The CLI binary is mounted read-only, and the sandbox has no keyring.
-    "antigravity": {
-        "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
-        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
-    },
-}
 
 # Native events that prove the CLI accepted the request.
 ACK_EVENTS = {
@@ -436,63 +386,48 @@ def observed_models(kind, lines):
     )
 
 
-def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
-    # Each project has at most one executing worker; each invocation gets a private prompt.
-    from shutil import copytree
-
-    runtime_root = work.parents[2] / "runtime"
-    runtime_root.mkdir(mode=0o700, exist_ok=True)
-    with ExitStack() as stack:
-        tmp = stack.enter_context(
-            tempfile.TemporaryDirectory(prefix=rid + "-", dir=runtime_root)
-        )
-        home = Path(tmp)
+def environment(cfg):
+    """The operator's environment, with the login profile as HOME if one is set."""
+    env = dict(os.environ)
+    if cfg.get("profile"):
         profile = Path(cfg["profile"]).expanduser()
-        if cfg.get("named_route") and not profile.is_dir():
+        if not profile.is_dir():
             raise Rejected("configured login profile unavailable")
-        profile = profile.resolve(strict=True)
-        claude_dir = None
-        if cfg.get("persist_claude_login") is True:
-            claude_dir = profile / ".claude"
-            if not claude_dir.is_dir() or claude_dir.is_symlink():
-                raise ValueError("expected private Claude profile directory")
-            # One CLI at a time can rotate this dedicated subscription's refresh token.
-            lock = stack.enter_context(
-                (claude_dir / ".halfwild-session.lock").open("a")
-            )
+        env["HOME"] = str(profile.resolve())
+    env.update({k: str(v) for k, v in cfg.get("env", {}).items()})
+    return env
+
+
+def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
+    """Run one agent turn in ``work`` and return its parsed status object."""
+    run = work.parent
+    request_file = run / "request.txt"
+    request_file.write_text(request, encoding="utf-8")
+    with ExitStack() as stack:
+        if cfg.get("exclusive_profile") is True and cfg.get("profile"):
+            # Some CLIs rotate refresh tokens; one turn at a time per profile.
+            lock_path = Path(cfg["profile"]).expanduser() / ".halfwild-session.lock"
+            lock = stack.enter_context(lock_path.open("a"))
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Rejected("dedicated authentication profile busy", 5) from None
-        copytree(
-            profile,
-            home,
-            dirs_exist_ok=True,
-            ignore=(
-                lambda p, n: [".claude"] if claude_dir and Path(p) == profile else []
-            ),
-        )
-        if claude_dir:
-            (home / ".claude").mkdir(mode=0o700)
-        (home / "request.txt").write_text(request, encoding="utf-8")
-        env = {**ADAPTER_ENV.get(kind, {}), **cfg.get("env", {})}
-        args = command(
-            work,
-            invocation(kind, cfg, model, rid),
-            home=home,
-            mounts=cfg.get("mounts", {}).items(),
-            env=env,
-            claude_dir=claude_dir,
-        )
+        env = environment(cfg)
+        args = invocation(kind, cfg, model, rid, request_file)
         with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
             inp.write(request.encode() if kind in STDIN_ADAPTERS else b"")
             inp.seek(0)
             before_launch()
             with subprocess.Popen(
-                args, stdin=inp, stdout=subprocess.PIPE, stderr=err, text=True
+                args,
+                cwd=work,
+                env=env,
+                stdin=inp,
+                stdout=subprocess.PIPE,
+                stderr=err,
+                text=True,
             ) as proc:
-                # The service's supervisor observes receipts while this CLI is running.
-                limit = cfg.get("timeout", 300)
+                limit = cfg.get("timeout", 3600)
                 expired = threading.Event()
 
                 def expire():
@@ -506,20 +441,20 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
                 lines = []
                 size = 0
                 accepted = False
-                for line in proc.stdout:
-                    size += len(line)
-                    if size > 4_000_000:
-                        proc.kill()
-                        raise ValueError("agent output exceeded limit")
-                    lines.append(line)
-                    if not accepted:
-                        try:
-                            event = json.loads(line)
-                        except ValueError:
-                            continue
-                        if acknowledged(event):
-                            ack()
-                            accepted = True
+                with (run / "agent.log").open("w", encoding="utf-8") as log:
+                    for line in proc.stdout:
+                        log.write(line)
+                        size += len(line)
+                        if size <= 4_000_000:
+                            lines.append(line)
+                        if not accepted:
+                            try:
+                                event = json.loads(line)
+                            except ValueError:
+                                continue
+                            if acknowledged(event):
+                                ack()
+                                accepted = True
                 code = proc.wait()
                 timeout.cancel()
             if expired.is_set():
@@ -527,11 +462,7 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
             route_error(lines)
             if code:
                 err.seek(0)
-                msg = (
-                    err.read(65536).decode(errors="replace")
-                    + " "
-                    + "".join(lines)[-4096:]
-                ).lower()
+                msg = (err.read(65536).decode(errors="replace") + " " + "".join(lines)[-4096:]).lower()
                 category = next(
                     (
                         s
@@ -539,21 +470,12 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
                             "unauthorized",
                             "not logged in",
                             "model not found",
-                            "permission denied",
                             "rate limit",
                             "unknown model",
                             "unknown option",
-                            "read-only file system",
-                            "erofs",
-                            "enoent",
-                            "eacces",
+                            "permission denied",
                             "not found",
-                            "permission",
-                            "sandbox",
-                            "bwrap",
-                            "requires",
                             "auth",
-                            "schema",
                             "unrecognized",
                             "missing",
                         )
@@ -567,7 +489,7 @@ def run_agent(kind, cfg, model, rid, work, request, ack, before_launch):
             "requested_model": model,
             "reported_models": observed_models(kind, lines),
         }
-        (work.parent / "native-route.json").write_text(json.dumps(evidence))
+        (run / "native-route.json").write_text(json.dumps(evidence))
         reply = decode(kind, lines)
         if not accepted:
             ack()

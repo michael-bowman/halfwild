@@ -96,7 +96,7 @@ def demo():
         s.observe("demo", 1, spec, "")
         conf = root / "config.toml"
         conf.write_text(
-            'demo=true\ninterval=0.2\n[projects.demo]\neditable=["value.py"]\ncontext=["value.py"]\ntest=[]\n[agents.demo]\nmodel="offline"\n'
+            'demo=true\ninterval=0.2\n[projects.demo]\n[agents.demo]\nmodel="offline"\n'
         )
         cmd = [
             sys.executable,
@@ -126,10 +126,10 @@ def demo():
             proc = subprocess.Popen(cmd)
             print("Controller restarted; observing original run.", flush=True)
             until(
-                lambda: s.db.execute("select phase from jobs").fetchone()[0] == "review"
+                lambda: s.db.execute("select phase from jobs").fetchone()[0] == "handed_off"
             )
             assert s.db.execute("select count(*) from runs").fetchone()[0] == 1
-            print("PASS: one run, same worker, verified fix, one simulated review.")
+            print("PASS: one run, same worker, survived a controller restart, handed off once.")
         finally:
             proc.terminate()
             proc.wait(timeout=10)
@@ -157,7 +157,7 @@ def table(rows):
 
 
 def doctor(cfg):
-    """Check host tools, tracker access and every configured agent; report all results."""
+    """Check git, tracker access and that every configured agent CLI starts."""
     failures = 0
 
     def report(ok, label, detail=""):
@@ -165,8 +165,7 @@ def doctor(cfg):
         failures += not ok
         print(("ok    " if ok else "FAIL  ") + label + (": " + detail if detail else ""))
 
-    for tool in ("git", "bwrap"):
-        report(bool(shutil.which(tool)), tool, shutil.which(tool) or "not on PATH")
+    report(bool(shutil.which("git")), "git", shutil.which("git") or "not on PATH")
     for name, project in cfg.get("projects", {}).items():
         try:
             info = Tracker(project).call()
@@ -175,51 +174,41 @@ def doctor(cfg):
             report(False, "project " + name, f"missing setting or environment variable {exc}")
         except Exception as exc:
             report(False, "project " + name, str(exc)[:160] or type(exc).__name__)
-    if shutil.which("bwrap"):
-        check_agents(cfg, report)
-    else:
-        print("Install bubblewrap to check agent CLIs.")
+    check_agents(cfg, report)
     print(f"{failures} problem(s) found." if failures else "All checks passed.")
     return 1 if failures else 0
 
 
 def check_agents(cfg, report):
-    """Start every configured agent CLI inside the sandbox and report its version."""
+    """Start every configured agent CLI in its own environment and report its version."""
+    from .agents import environment
     from .routes import definition
-    from .sandbox import command
 
-    configured = [(name, name, agent) for name, agent in cfg.get("agents", {}).items() if "profile" in agent]
+    configured = [(name, name, agent) for name, agent in cfg.get("agents", {}).items()]
     for name in cfg.get("profiles", {}):
         try:
             route, runtime = definition(cfg, name)
             configured.append((name, route["agent"], runtime))
         except Exception as exc:
             report(False, "profile " + name, f"invalid configuration: {exc}")
-    with tempfile.TemporaryDirectory() as d:
+    for name, adapter, a in configured:
+        label = f"agent {name} ({adapter})"
         try:
-            subprocess.run(command(Path(d), ["/usr/bin/true"]), check=True, timeout=30)
-            report(True, "sandbox", "bubblewrap namespaces available")
+            env = environment(a)
         except Exception as exc:
-            report(False, "sandbox", "bubblewrap could not start: " + type(exc).__name__)
-            return
-        for name, adapter, a in configured:
-            profile = Path(a["profile"]).expanduser()
-            if not profile.is_dir():
-                report(False, f"agent {name} ({adapter})", f"missing private profile {profile}")
-                continue
-            try:
-                with tempfile.TemporaryDirectory() as h:
-                    argv = command(
-                        Path(d),
-                        a.get("command", [adapter]) + ["--version"],
-                        home=Path(h),
-                        mounts=a.get("mounts", {}).items(),
-                        env=a.get("env", {}),
-                    )
-                    version = subprocess.check_output(argv, timeout=60, text=True, stderr=subprocess.STDOUT)
-                report(True, f"agent {name} ({adapter})", version.strip().splitlines()[-1][:120] if version.strip() else "")
-            except Exception as exc:
-                report(False, f"agent {name} ({adapter})", f"CLI did not start: {type(exc).__name__}")
+            report(False, label, str(exc) or type(exc).__name__)
+            continue
+        try:
+            version = subprocess.check_output(
+                list(a.get("command", [adapter])) + ["--version"],
+                env=env,
+                timeout=60,
+                text=True,
+                stderr=subprocess.STDOUT,
+            )
+            report(True, label, version.strip().splitlines()[-1][:120] if version.strip() else "")
+        except Exception as exc:
+            report(False, label, f"CLI did not start: {type(exc).__name__}")
 
 
 def main():
@@ -251,11 +240,15 @@ def main():
     a.add_argument("project")
     a.add_argument("issue", type=int)
     a.add_argument("--reason", required=True)
+    a = sub.add_parser(
+        "requeue", help="give a held, handed-off or failed issue another turn"
+    )
+    a.add_argument("project")
+    a.add_argument("issue", type=int)
+    a.add_argument("--reason", required=True)
     a = sub.add_parser("resolve")
     a.add_argument("run")
-    a.add_argument(
-        "kind", choices=["agent", "branch", "review", "note", "merge", "closure"]
-    )
+    a.add_argument("kind", choices=["agent"])
     a.add_argument(
         "--confirmed-absent",
         required=True,
@@ -313,10 +306,11 @@ def main():
                 (args.project, args.issue),
             ):
                 print(json.dumps(dict(past)))
-            for row in s.db.execute(
-                "select kind,state,receipt from effects where run=?", (rows[0]["run"],)
-            ):
-                print(json.dumps(dict(row)))
+        return
+    if args.action == "requeue":
+        with (root / "controller.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            s.requeue(args.project, args.issue, args.reason)
         return
     if args.action == "reroute":
         with (root / "controller.lock").open("a") as lock:
@@ -331,32 +325,26 @@ def main():
         with (root / "controller.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             s.db.execute("begin immediate")
-            if args.kind == "agent":
-                group_alive = False
-                if r["pid"]:
-                    try:
-                        os.killpg(r["pid"], 0)
-                        group_alive = True
-                    except ProcessLookupError:
-                        pass
-                if (
-                    r["state"] not in ("uncertain", "failed")
-                    or group_alive
-                    or (r["pid"] and birth(r["pid"]) == r["birth"])
-                ):
-                    raise ValueError("original runtime still owned or state ineligible")
-                s.db.execute(
-                    "update runs set state='abandoned' where id=?", (args.run,)
-                )
-                s.db.execute(
-                    "update jobs set phase=case when phase='cancelled-uncertain' then 'cancelled' else 'queued' end,reason='operator reconciled' where run=?",
-                    (args.run,),
-                )
-            elif not s.db.execute(
-                "update effects set state='retry' where run=? and kind=? and state='intent'",
-                (args.run, args.kind),
-            ).rowcount:
-                raise ValueError("no uncertain publication for this identity")
+            group_alive = False
+            if r["pid"]:
+                try:
+                    os.killpg(r["pid"], 0)
+                    group_alive = True
+                except ProcessLookupError:
+                    pass
+            if (
+                r["state"] not in ("uncertain", "failed")
+                or group_alive
+                or (r["pid"] and birth(r["pid"]) == r["birth"])
+            ):
+                raise ValueError("original runtime still owned or state ineligible")
+            s.db.execute(
+                "update runs set state='abandoned' where id=?", (args.run,)
+            )
+            s.db.execute(
+                "update jobs set phase=case when phase='cancelled-uncertain' then 'cancelled' else 'queued' end,reason='operator reconciled' where run=?",
+                (args.run,),
+            )
             s.event(
                 args.run,
                 "operator reconciliation "

@@ -1,4 +1,4 @@
-"""Execution and publication identities. Only SQLite transactions allocate capacity."""
+"""Durable dispatch state. Only SQLite transactions allocate capacity."""
 
 import json
 import re
@@ -74,6 +74,16 @@ class State:
                     "alter table runs add column role TEXT NOT NULL DEFAULT 'worker'"
                 )
                 self.db.execute("drop index if exists project_slot")
+            if "turns" not in {
+                r["name"] for r in self.db.execute("pragma table_info(jobs)")
+            }:
+                self.db.execute("alter table jobs add column turns INTEGER NOT NULL DEFAULT 0")
+            # 0.3 publication phases: HalfWild no longer publishes or merges.
+            self.db.execute(
+                """update jobs set phase='held',reason='unfinished 0.3 publication; finish it on the tracker, then requeue'
+                   where phase in ('publishing','merging')"""
+            )
+            self.db.execute("update jobs set phase='handed_off' where phase='review'")
             self.db.execute("""create unique index if not exists project_slot on runs(project)
                              where role='worker' and state in ('reserved','accepted','uncertain')""")
             self.db.commit()
@@ -188,6 +198,22 @@ class State:
             self.db.rollback()
             raise
 
+    def requeue(self, project, issue, reason):
+        """Operator decision: give a held, handed-off or failed item another turn."""
+        self.db.execute("begin immediate")
+        try:
+            if not self.db.execute(
+                """update jobs set phase='waiting',reason='operator requeue',turns=0
+                   where project=? and issue=? and phase in ('held','handed_off','failed','done','cancelled')""",
+                (project, issue),
+            ).rowcount:
+                raise ValueError("only a held, handed-off, failed, done or cancelled item can be requeued")
+            self.event(None, f"operator requeue {project}#{issue}: {reason[:180]}")
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
     def claim(self, rid, pid, birth):
         return (
             self.db.execute(
@@ -200,7 +226,9 @@ class State:
     def finish(self, rid, status, result):
         """Commit result and next step together; waiting releases the partial-index slot."""
         phases = {
-            "ready": "publishing",
+            "done": "handed_off",
+            "continue": "queued",
+            "held": "held",
             "blocked": "waiting",
             "failed": "failed",
             "uncertain": "uncertain",
@@ -208,7 +236,6 @@ class State:
             "consult": "waiting",
             "advised": "waiting",
             "advice_missing": "waiting",
-            "retry": "queued",
         }
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -221,7 +248,7 @@ class State:
                     "select route from assignments where run=?", (rid,)
                 ).fetchone()
                 route = json.loads(assignment[0]) if assignment else {}
-                if status in ("ready", "blocked", "consult") and route:
+                if status in ("done", "continue", "held", "blocked", "consult") and route:
                     self.db.execute(
                         """insert or ignore into job_routes select project,issue,?
                                     from runs where id=? and role='worker'""",
@@ -290,7 +317,9 @@ class State:
                 self.db.execute(
                     """update jobs set phase=case when phase='draining' then ? else ? end,
                     reason=case when phase='draining' then reason || '; original run retained: ' || ? else ? end,
-                    waits=?, checkpoint=coalesce(nullif(?, ''),checkpoint) where run=?""",
+                    waits=?, checkpoint=coalesce(nullif(?, ''),checkpoint),
+                    turns=case when ?='continue' then turns+1 when ? in ('done','held','blocked') then 0 else turns end
+                    where run=?""",
                     (
                         "cancelled-uncertain" if status == "uncertain" else "cancelled",
                         phases[status],
@@ -298,6 +327,8 @@ class State:
                         result.get("reason", ""),
                         json.dumps(result.get("depends_on", [])),
                         result.get("checkpoint", ""),
+                        status,
+                        status,
                         rid,
                     ),
                 )

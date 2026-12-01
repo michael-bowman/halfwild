@@ -67,7 +67,7 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(self.row()[0], "draining")
         self.s.observe("p", 2, self.spec, "")
         self.assertIsNone(self.s.reserve(1, {("p", 2)}))
-        self.s.finish(self.rid, "ready", {"commit": "original", "checkpoint": "saved"})
+        self.s.finish(self.rid, "done", {"reason": "original", "checkpoint": "saved"})
         self.assertEqual(self.row()[0], "cancelled")
         self.assertIsNotNone(self.s.reserve(1, {("p", 2)}))
         self.assertIn(
@@ -77,42 +77,51 @@ class ReliabilityTests(unittest.TestCase):
             ).fetchone()[0],
         )
 
-    def test_definite_preflight_failure_releases_slot(self):
+    def test_missing_login_profile_releases_slot_before_launch(self):
         (self.path / "work").mkdir()
         (self.path / "assignment.json").write_text(
             json.dumps(
                 dict(
-                    project={"context": ["*.py"], "editable": ["*.py"]},
+                    project={},
                     spec=self.spec,
+                    repo="owner/repo",
+                    base="main",
+                    branch="halfwild/1",
                     agent_config={"profile": str(self.path / "absent")},
                 )
             )
         )
         worker(self.root, self.rid)
-        self.assertEqual(self.row()[0], "failed")
+        self.assertEqual(tuple(self.row()), ("waiting", "configured login profile unavailable"))
         self.s.observe("p", 2, self.spec, "")
         self.assertIsNotNone(self.s.reserve(1, {("p", 2)}))
 
-    def test_publication_wait_does_not_freeze_other_eligible_jobs(self):
-        self.s.finish(self.rid, "ready", {"commit": "sha"})
-        with (
-            patch.object(self.e, "publish", side_effect=TimeoutError()),
-            patch.object(self.e, "discover", return_value=set()),
-        ):
-            self.e.tick()
-        self.assertTrue(self.e.available("p"))
-
-    def test_cancelled_publication_keeps_verified_commit_and_stops_polling(self):
-        self.s.finish(self.rid, "ready", {"commit": "sha"})
+    def test_tracker_closure_completes_handed_off_work_and_reopening_requeues(self):
+        self.s.finish(self.rid, "done", {"reason": "agent reported done"})
+        self.e.conf["agents"]["codex"] = {"model": "fixture"}
         tracker = Mock()
-        tracker.selected.return_value = False
-        with (
-            patch("halfwild.engine.Tracker", return_value=tracker),
-            patch.object(self.e, "discover", return_value=set()),
-        ):
-            self.e.tick()
-        self.assertEqual(self.row()[0], "cancelled")
-        self.assertTrue(self.e.available("p"))
+        tracker.issues.return_value = [dict(number=1, title="t", body="", labels=[])]
+        with patch("halfwild.engine.Tracker", return_value=tracker):
+            self.assertEqual(self.e.discover(), set())
+            self.assertEqual(self.row()[0], "handed_off")
+            tracker.issues.return_value = []
+            tracker.closed.return_value = True
+            self.e.discover()
+            self.assertEqual(tuple(self.row()), ("done", "closed on the tracker"))
+            tracker.issues.return_value = [dict(number=1, title="t", body="", labels=[])]
+            self.assertEqual(self.e.discover(), {("p", 1)})
+            self.assertEqual(self.row()[0], "queued")
+
+    def test_label_removed_from_held_work_is_not_marked_done(self):
+        self.s.finish(self.rid, "held", {"reason": "agent blocked: owner decision"})
+        tracker = Mock()
+        tracker.issues.return_value = []
+        tracker.closed.return_value = False
+        with patch("halfwild.engine.Tracker", return_value=tracker):
+            self.e.discover()
+            self.e.discover()
+        self.assertEqual(tuple(self.row()), ("waiting", "closed or selection label removed"))
+        self.assertEqual(tracker.closed.call_count, 1)
 
     def test_unreadable_dependency_blocks_only_its_dependent(self):
         tracker = Mock()
@@ -129,9 +138,10 @@ class ReliabilityTests(unittest.TestCase):
             self.s.db.execute("select reason from jobs where issue=2").fetchone()[0],
         )
 
-    def test_bad_receipt_holds_its_original_without_stopping_ticks(self):
+    def test_bad_saved_status_holds_its_original_without_stopping_ticks(self):
         self.s.claim(self.rid, 99999999, "old-boot")
-        (self.path / "verified.json").write_text("{")
+        (self.path / "assignment.json").write_text("{}")
+        (self.path / "reply.json").write_text("{")
         with patch.object(self.e, "discover", return_value=set()) as discovery:
             self.e.tick()
         self.assertEqual(self.row()[0], "uncertain")
@@ -145,97 +155,60 @@ class ReliabilityTests(unittest.TestCase):
 []
 ```""")
 
-    def test_recover_saved_reply_preserves_interrupted_work(self):
-        from halfwild import gitops
-
-        checkout = self.path / "checkout"
-        gitops.git(None, "init", str(checkout))
-        (checkout / "calc.py").write_text("old")
-        gitops.git(checkout, "add", ".")
-        gitops.git(checkout, "commit", "-m", "seed")
-        work = self.path / "work"
-        work.mkdir()
-        (work / "operator-draft").write_text("preserve me")
-        data = dict(
-            spec=self.spec,
-            project=dict(editable=["*.py"], test=["true"]),
-            base_sha=gitops.git(checkout, "rev-parse", "HEAD"),
-        )
-        (self.path / "assignment.json").write_text(json.dumps(data))
-        (self.path / "reply.json").write_text(
-            '{"edits":[{"path":"calc.py","before":"old","after":"new"}]}'
-        )
+    def test_saved_status_is_recorded_after_worker_exit_and_never_rerun(self):
+        (self.path / "assignment.json").write_text(json.dumps(dict(spec=self.spec, project={"max_turns": 5})))
+        (self.path / "reply.json").write_text('{"status":"continue","checkpoint":"tests pass; open review next"}')
         self.s.claim(self.rid, 99999999, "old-boot")
-        with patch("halfwild.engine.verify", return_value=0):
+        with patch.object(self.e, "spawn", side_effect=AssertionError("duplicate worker")):
             self.e.recover(self.s.db.execute("select * from runs").fetchone())
-        self.assertEqual(self.row()[0], "publishing")
-        self.assertEqual((checkout / "calc.py").read_text(), "new")
+        self.assertEqual(self.row()[0], "queued")
         self.assertEqual(
-            next(self.path.glob("work.interrupted-*/operator-draft")).read_text(),
-            "preserve me",
+            self.s.db.execute("select checkpoint from jobs where issue=1").fetchone()[0],
+            "tests pass; open review next",
         )
 
-    def test_one_slot_overlap_cancel_failure_unblock_and_retained_edits(self):
-        from halfwild import gitops
+    def test_turn_limit_holds_an_agent_that_keeps_continuing(self):
+        from halfwild.engine import finish_reply
+
+        data = dict(spec=self.spec, project={"max_turns": 2})
+        finish_reply(self.s, self.rid, data, {"status": "continue", "checkpoint": "1"})
+        self.assertEqual(self.row()[0], "queued")
+        second = self.s.reserve(1, {("p", 1)})
+        finish_reply(self.s, second, data, {"status": "continue", "checkpoint": "2"})
+        self.assertEqual(self.row()[0], "held")
+        self.assertIn("turn limit reached", self.row()[1])
+
+    def test_one_slot_overlap_cancel_hold_unblock(self):
         from halfwild.engine import finish_reply
 
         # 2 belongs to an open external dependency. 1 is already executing.
         self.e.conf["agents"]["codex"] = {"model": "small"}
         tracker = Mock()
         issues = [
-            dict(
-                number=n,
-                title="test",
-                body="Depends on: #99" if n == 2 else "",
-                labels=[],
-            )
+            dict(number=n, title="test", body="Depends on: #99" if n == 2 else "", labels=[])
             for n in (2, 3, 4)
         ]
         tracker.issues.side_effect = lambda: iter(issues)
         tracker.closed.return_value = False
-        reply = {"edits": [{"path": "source.py", "before": "0", "after": "1"}]}
 
-        def apply_result(rid, n, rc):
-            path = self.root / "runs" / rid
-            path.mkdir(exist_ok=True)
-            checkout = path / "checkout"
-            gitops.git(None, "init", str(checkout))
-            (checkout / "source.py").write_text("0")
-            gitops.git(checkout, "add", ".")
-            gitops.git(checkout, "commit", "-m", "seed")
-            gitops.materialize(checkout, path / "work")
-            with patch("halfwild.engine.verify", return_value=rc):
-                finish_reply(
-                    self.s,
-                    rid,
-                    path,
-                    dict(
-                        spec=dict(self.spec, number=n),
-                        project=dict(editable=["*.py"], test=["true"]),
-                    ),
-                    reply,
-                )
-            return path
+        def report(rid, n, reply):
+            finish_reply(self.s, rid, dict(spec=dict(self.spec, number=n), project={}), reply)
 
         with patch("halfwild.engine.Tracker", return_value=tracker):
             allowed = self.e.discover()
             self.assertEqual(allowed, {("p", 3), ("p", 4)})
             self.assertIsNone(self.s.reserve(1, allowed))
-            cancelled = apply_result(self.rid, 1, 0)
+            report(self.rid, 1, {"status": "done"})
             self.assertEqual(self.row()[0], "cancelled")
-            self.assertEqual((cancelled / "checkout/source.py").read_text(), "1")
-            failed = self.s.reserve(1, allowed)
-            directory = apply_result(failed, 3, 1)
-            self.assertEqual((directory / "work/source.py").read_text(), "1")
-            self.assertEqual((directory / "checkout/source.py").read_text(), "0")
+            held = self.s.reserve(1, allowed)
+            report(held, 3, {"status": "blocked", "reason": "needs production access"})
             independent = self.s.reserve(1, allowed)
-            apply_result(independent, 4, 0)
+            report(independent, 4, {"status": "done"})
             tracker.closed.return_value = True
             self.assertIsNotNone(self.s.reserve(1, self.e.discover()))
             jobs = dict(self.s.db.execute("select issue,phase from jobs"))
-            self.assertEqual(
-                jobs, {1: "cancelled", 2: "running", 3: "failed", 4: "publishing"}
-            )
+            self.assertEqual(jobs, {1: "cancelled", 2: "running", 3: "held", 4: "handed_off"})
+            self.assertIn("needs production access", self.s.db.execute("select reason from jobs where issue=3").fetchone()[0])
 
     def test_original_worker_disappears_before_reply_and_operator_recovers(self):
         import subprocess
@@ -246,8 +219,11 @@ class ReliabilityTests(unittest.TestCase):
         (self.path / "assignment.json").write_text(
             json.dumps(
                 {
-                    "project": {"context": ["*.py"], "editable": ["*.py"]},
+                    "project": {},
                     "spec": self.spec,
+                    "repo": "owner/repo",
+                    "base": "main",
+                    "branch": "halfwild/1",
                     "agent_config": {},
                 }
             )

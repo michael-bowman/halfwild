@@ -1,5 +1,9 @@
 # Compatibility
 
+## v0.4.0: dispatcher only
+
+v0.4.0 changes what an agent turn is: the agent now does the issue's work itself and reports a status. The deterministic suite covers scheduling, dependencies, routes, consultations, restarts, statuses, turn limits, tracker closure and the 0.1 and 0.3 database upgrades, and a test runs a stand-in CLI in the workspace through the real launcher. **No live agent or tracker runs have been recorded for this version yet.** The v0.2.0 and v0.3.0 results below exercised the earlier edit-and-verify contract and do not carry over.
+
 ## v0.3.0: Antigravity CLI adapter
 
 Antigravity CLI 1.5.20 ran inside the HalfWild sandbox from a disposable copy of a dedicated signed-in profile, accepted the request on stdin and acknowledged it through its `init` event. The provider then refused service for the test host's region, and HalfWild classified that refusal as an account-level hold on the login profile. A completed model turn and a verified fix on GitHub or GitLab have not been recorded yet.

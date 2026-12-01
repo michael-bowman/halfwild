@@ -4,18 +4,17 @@ interval = 15
 [projects.example]
 tracker = "gitlab" # or "github"
 # host = "gitlab.example.edu" # self-hosted GitLab or GitHub Enterprise Server
-repo = "your-group/your-private-fixture"
-token_env = "HALFWILD_TRACKER_TOKEN"
+repo = "your-group/your-project"
+token_env = "HALFWILD_TRACKER_TOKEN" # read access is enough for HalfWild itself
 base = "main"
 label = "halfwild"
 agent = "codex"
-context = ["src/*.py", "tests/*.py"]
-editable = ["src/*.py"]
-test = ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"]
+max_turns = 5 # consecutive "continue" turns before the issue is held
 
 [agents.codex]
 model = "your-account-model"
-profile = "~/.config/halfwild/profiles/codex"
-command = ["/opt/codex/bin/codex"]
-[agents.codex.mounts]
-"/opt/codex" = "/path/to/standalone/codex-runtime"
+command = ["codex"]
+# The agent runs in your environment. Grant it whatever access the work needs:
+args = ["--dangerously-bypass-approvals-and-sandbox"]
+# profile = "~/.config/halfwild/profiles/codex" # optional HOME for a separate login
+timeout = 3600

@@ -6,7 +6,7 @@ from halfwild.engine import Engine, atomic
 
 
 class RecoveryTests(unittest.TestCase):
-    def test_controller_recovers_verified_original_after_worker_exit(self):
+    def test_controller_records_saved_status_after_worker_exit_without_rerunning(self):
         with tempfile.TemporaryDirectory() as tmp:
             e = Engine({"demo": True, "projects": {"demo": {}}, "agents": {}}, tmp)
             s = e.state
@@ -17,17 +17,18 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(s.claim(rid, 900000000, "previous-boot"))
             directory = Path(tmp) / "runs" / rid
             directory.mkdir(parents=True)
-            atomic(directory / "verified.json", {"commit": "demo", "test": "pass"})
+            atomic(directory / "assignment.json", {"spec": {"number": 1}, "project": {}})
+            atomic(directory / "reply.json", {"status": "done"})
             with patch.object(
                 e, "spawn", side_effect=AssertionError("duplicate worker")
             ):
                 e.tick()
             self.assertEqual(
-                s.db.execute("select phase from jobs").fetchone()[0], "review"
+                s.db.execute("select phase from jobs").fetchone()[0], "handed_off"
             )
             self.assertEqual(s.db.execute("select count(*) from runs").fetchone()[0], 1)
 
-    def test_crash_before_verification_preserves_uncertain_ownership(self):
+    def test_crash_before_status_preserves_uncertain_ownership(self):
         with tempfile.TemporaryDirectory() as tmp:
             e = Engine({"demo": True, "projects": {"demo": {}}, "agents": {}}, tmp)
             s = e.state
@@ -63,11 +64,10 @@ class RecoveryTests(unittest.TestCase):
             finish_reply(
                 s,
                 rid,
-                Path(tmp),
                 {"project": {}, "spec": spec, "checkpoint": "resume work"},
                 {"depends_on": [6]},
             )
             self.assertEqual(
-                s.db.execute("select phase from jobs").fetchone()[0], "failed"
+                s.db.execute("select phase from jobs").fetchone()[0], "held"
             )
             self.assertIsNone(s.reserve(1, {("p", 7)}))

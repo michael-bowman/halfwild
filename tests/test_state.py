@@ -3,7 +3,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from halfwild.engine import Engine
 from halfwild.state import State, dependencies
 
 
@@ -64,7 +63,7 @@ class DispatchTests(unittest.TestCase):
         )
         self.job("p", 2)
         other = self.s.reserve(1, self.allowed)
-        self.s.finish(other, "ready", {"commit": "test"})
+        self.s.finish(other, "done", {"reason": "handed off"})
         self.job("p", 1)
         new = self.s.reserve(1, self.allowed)
         self.assertNotEqual(r, new)
@@ -75,22 +74,20 @@ class DispatchTests(unittest.TestCase):
             "retain analysis",
         )
 
-    def test_ambiguous_tracker_write_then_restart(self):
-        e = Engine({}, self.root)
-        accepted = []
-
-        def uncertain():
-            accepted.append("url")
-            raise TimeoutError()
-
-        with self.assertRaises(TimeoutError):
-            e.effect("r", "review", lambda: None, uncertain)
-        e = Engine({}, self.root)
-        with self.assertRaises(ValueError):
-            e.effect("r", "review", lambda: None, uncertain)
-        self.assertEqual(e.effect("r", "review", lambda: accepted[0], uncertain), "url")
-        self.assertEqual(e.effect("r", "review", lambda: None, uncertain), "url")
-        self.assertEqual(len(accepted), 1)
+    def test_continue_requeues_and_requeue_resets_turns(self):
+        self.job("p")
+        r = self.s.reserve(1, self.allowed)
+        self.s.finish(r, "continue", {"reason": "more", "checkpoint": "step 2"})
+        row = self.s.db.execute("select phase,turns,checkpoint from jobs").fetchone()
+        self.assertEqual(tuple(row), ("queued", 1, "step 2"))
+        r = self.s.reserve(1, self.allowed)
+        self.s.finish(r, "held", {"reason": "agent blocked: needs a decision"})
+        self.assertEqual(tuple(self.s.db.execute("select phase,turns from jobs").fetchone()), ("held", 0))
+        self.assertIsNone(self.s.reserve(1, self.allowed))
+        self.s.requeue("p", 1, "owner answered on the issue")
+        self.assertEqual(self.s.db.execute("select phase from jobs").fetchone()[0], "waiting")
+        with self.assertRaisesRegex(ValueError, "can be requeued"):
+            self.s.requeue("p", 1, "twice")
 
     def test_dependencies(self):
         self.assertEqual(dependencies("Depends on: #2, #4"), [2, 4])

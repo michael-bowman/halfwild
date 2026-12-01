@@ -96,11 +96,7 @@ class Backlog(unittest.TestCase):
                 if tick == 0 and r == rows[0]:
                     self.trackers[key[0]].data.pop(key[1])
                     self.e.discover()
-                self.e.state.finish(r["id"], "ready", {"commit": "test"})
-                self.db.execute(
-                    "update jobs set phase='review' where run=? and phase='publishing'",
-                    (r["id"],),
-                )
+                self.e.state.finish(r["id"], "done", {"reason": "handed off"})
                 self.trackers[key[0]].done.add(key[1])
             if tick == 10:
                 for t in self.trackers.values():
@@ -109,9 +105,10 @@ class Backlog(unittest.TestCase):
                 break
         self.assertEqual(len(completed), 44)
         self.assertEqual(max_slots, 2)
+        self.e.discover()
         self.assertEqual(
             dict(self.db.execute("select phase,count(*) from jobs group by phase")),
-            {"review": 43, "cancelled": 1},
+            {"done": 43, "cancelled": 1},
         )
 
     def profiles(self):
@@ -168,7 +165,7 @@ class Backlog(unittest.TestCase):
 
         def finish(run, spec, reply):
             finish_reply(
-                self.e.state, run, self.root, {"spec": spec, "project": {}}, reply
+                self.e.state, run, {"spec": spec, "project": {}}, reply
             )
 
         question = dict(
@@ -250,7 +247,6 @@ class Backlog(unittest.TestCase):
         finish_reply(
             self.e.state,
             rid,
-            self.root,
             {"spec": spec, "project": {}},
             {"consult": dict(question="q", tried="a", observed="error")},
         )
@@ -300,7 +296,6 @@ class Backlog(unittest.TestCase):
         finish_reply(
             self.e.state,
             r,
-            self.root,
             {"spec": spec, "project": {}},
             {"consult": dict(question="why", tried="case", observed="failed")},
         )
@@ -330,18 +325,11 @@ class Backlog(unittest.TestCase):
         def accept(rid):
             self.assertTrue(self.e.state.claim(rid, os.getpid(), birth(os.getpid())))
 
-        def publish(job):
-            self.db.execute("update jobs set phase='review' where run=?", (job["run"],))
-            self.trackers[job["project"]].done.add(job["issue"])
-
         seen = set()
         for at in range(60):
             if at in (1, 11):
                 self.restart()
-            with (
-                patch.object(self.e, "start", side_effect=accept),
-                patch.object(self.e, "publish", side_effect=publish),
-            ):
+            with patch.object(self.e, "start", side_effect=accept):
                 self.e.tick()
             rows = self.db.execute(
                 "select * from runs where state='accepted'"
@@ -354,13 +342,15 @@ class Backlog(unittest.TestCase):
                 seen.add(identity)
                 if j["issue"] == 5:
                     self.assertIn(2, self.trackers[j["project"]].done)
-                self.e.state.finish(j["id"], "ready", {"commit": "deterministic"})
+                self.e.state.finish(j["id"], "done", {"reason": "handed off"})
+                self.trackers[j["project"]].done.add(j["issue"])
             if len(seen) == 44 and not rows:
                 break
         self.assertEqual(len(seen), 44)
+        self.e.discover()
         self.assertEqual(
             self.db.execute(
-                "select count(*) from jobs where phase='review'"
+                "select count(*) from jobs where phase='done'"
             ).fetchone()[0],
             44,
         )
@@ -383,8 +373,6 @@ class Backlog(unittest.TestCase):
             (Path(__file__).parents[1] / "examples/backlog.toml").read_text()
         )
         e = Engine(config, self.root)
-        self.assertFalse(config["projects"]["client"]["auto_merge"])
-        self.assertTrue(config["projects"]["service"]["auto_merge"])
         route = routes.select(config, config["projects"]["service"], [], e.state.db)
         self.assertEqual(
             (route["agent"], route["auth"]), ("codex", "coding-subscription")
@@ -410,13 +398,12 @@ class Backlog(unittest.TestCase):
         finish_reply(
             self.e.state,
             rid,
-            self.root,
             {"project": {}, "spec": spec},
             {"consult": dict(question="q", tried="x", observed="y")},
         )
         rid, spec = take()
         finish_reply(
-            self.e.state, rid, self.root, {"project": {}, "spec": spec}, {"advice": ""}
+            self.e.state, rid, {"project": {}, "spec": spec}, {"advice": ""}
         )
         self.restart()
         rid, spec = take()
@@ -425,7 +412,7 @@ class Backlog(unittest.TestCase):
             ("consultant", "second", 1),
         )
         finish_reply(
-            self.e.state, rid, self.root, {"project": {}, "spec": spec}, {"advice": " "}
+            self.e.state, rid, {"project": {}, "spec": spec}, {"advice": " "}
         )
         self.assertFalse(self.e.discover())
         self.assertIn(

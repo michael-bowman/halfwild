@@ -26,10 +26,9 @@ def definition(conf, alias, legacy=False):
         runtime = conf["agents"][adapter]
         auth_config = conf["auth_profiles"][route["auth"]]
         config = dict(runtime, profile=auth_config["profile"], named_route=True)
-        if auth_config.get("persist_claude_login") is True:
-            if adapter not in ("claude", "openclaw"):
-                raise Unavailable("persist_claude_login requires a Claude CLI backend")
-            config["persist_claude_login"] = True
+        if auth_config.get("exclusive") is True or auth_config.get("persist_claude_login") is True:
+            # One turn at a time for CLIs that rotate a profile's refresh token.
+            config["exclusive_profile"] = True
         method = auth_config.get("method", "subscription")
         if method not in ("subscription", "api"):
             raise Unavailable("unknown authentication method")
