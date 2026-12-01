@@ -4,6 +4,13 @@
 
 Session resume was checked against the real CLIs before release: Codex CLI resumed a thread by the `thread_id` from its `thread.started` event, and Claude Code resumed a session by the ID HalfWild assigned; both recalled a word from the previous turn. Process custody, deadlines, reports, wake, routing knobs and migrations are covered by the deterministic suite. Live results from running HalfWild's own backlog on the maintainer's projects are recorded below as they accumulate.
 
+### Live: maintainer's VPS, 2026-12-01
+
+HalfWild replaced the maintainer's private dispatcher on its GitLab projects, running Codex CLI 0.172 (GPT-6.2 Astra, medium reasoning, full access) as a systemd user service.
+
+- **Disposable project, two dependent issues.** Each worker created its change, opened and merged a merge request and closed its issue in about a minute; the dependent issue started only after the first was closed. This run exposed that an issue the agent closes during its own turn was recorded as `cancelled`, fixed in v0.5.1.
+- **Migrated in-flight issue.** An issue moved over from the previous dispatcher continued in its adopted git worktree (v0.5.2) with an imported checkpoint. After a 53-minute turn the worker shipped the change, closed the issue with its evaluation, and reported `done` with `halfwild report`; HalfWild recorded it `done` from the tracker and saved the Codex thread for resumption. The project's next issue started on the freed slot.
+
 ## v0.4.0: dispatcher only
 
 v0.4.0 changes what an agent turn is: the agent now does the issue's work itself and reports a status. The deterministic suite covers scheduling, dependencies, routes, consultations, restarts, statuses, turn limits, tracker closure and the 0.1 and 0.3 database upgrades, and a test runs a stand-in CLI in the workspace through the real launcher. **No live agent or tracker runs have been recorded for this version yet.** The v0.2.0 and v0.3.0 results below exercised the earlier edit-and-verify contract and do not carry over.
