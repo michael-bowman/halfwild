@@ -1,6 +1,6 @@
 # Compatibility
 
-## Unreleased: Antigravity CLI adapter
+## v0.3.0: Antigravity CLI adapter
 
 Antigravity CLI 1.5.20 ran inside the HalfWild sandbox from a disposable copy of a dedicated signed-in profile, accepted the request on stdin and acknowledged it through its `init` event. The provider then refused service for the test host's region, and HalfWild classified that refusal as an account-level hold on the login profile. A completed model turn and a verified fix on GitHub or GitLab have not been recorded yet.
 

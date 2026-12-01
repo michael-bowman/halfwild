@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 ### Added
 - Antigravity CLI adapter (`antigravity`), so a Google AI subscription can work the backlog. The request is sent on stdin, slash-command expansion is disabled, and a provider location refusal holds the login profile instead of failing the issue.
