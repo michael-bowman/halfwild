@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.3
+
+### Fixed
+- The Telegram notification example failed with a Python syntax error from its shell quoting, so it never sent anything. It is now covered by a test.
+
 ## 0.5.2
 
 ### Added
