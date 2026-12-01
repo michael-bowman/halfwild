@@ -469,7 +469,7 @@ def observed_models(kind, lines):
 def environment(cfg, strip=(), extra=None):
     """The operator's environment, with the login profile as HOME if one is set."""
     env = dict(os.environ)
-    for name in strip:
+    for name in (*strip, *cfg.get("unset_env", ())):
         env.pop(name, None)
     if cfg.get("profile"):
         profile = Path(cfg["profile"]).expanduser()

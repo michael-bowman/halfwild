@@ -37,6 +37,29 @@ timeout = 3600
 
 Agents also read their own configuration as usual, such as `AGENTS.md`, `CLAUDE.md`, skills and MCP servers from their home and the repository. That is how an operator gives a HalfWild agent the same tools and rules as an interactive session.
 
+## Per-profile overrides
+
+A profile uses its adapter's settings unless it overrides them. That lets two profiles share one CLI but run it differently, for example a consultant that should advise rather than change anything:
+
+| Key | Meaning |
+|---|---|
+| `args` | Replaces the agent's `args` for this profile. |
+| `env` | Added to the agent's `env`, overriding variables with the same name. |
+| `unset_env` | Variable names removed from the agent's environment, both the agent's `env` and the environment HalfWild inherited. |
+
+```toml
+[profiles.advisor]
+adapter = "codex"
+model = "your-account-model"
+auth = "coding-subscription"
+# Same full-access CLI, but without the worker's push credentials and token:
+unset_env = ["GIT_CONFIG_COUNT", "GITLAB_TOKEN"]
+# Or let the CLI enforce it, at the cost of network access for research:
+# args = ["-s", "read-only"]
+```
+
+HalfWild only passes these settings through. Removing variables takes away the credentials they carry, but an agent without a sandbox can still use anything else its user can read, such as files in the home directory. To enforce a limit, use the CLI's own sandbox or a separate user or container.
+
 ## Git and the tracker
 
 HalfWild clones with the project's token over HTTPS and does not store it in the clone. The token comes from the environment variable named by `token_env`, or from the output of `token_command` (for example a secret-manager lookup), cached for an hour and refreshed on 401/403. The `token_env` variable is removed from agents' environment unless the project sets `share_token = true`. The agent pushes, opens reviews and comments with its own credentials, for example the operator's Git credential helper, `gh`/`glab` logins or a token in its environment. HalfWild's token only needs to read issues and clone.

@@ -18,6 +18,24 @@ class Rejected(RuntimeError):
         self.account_limit = account_limit
 
 
+def apply_overrides(config, route):
+    """A profile may replace its agent's ``args``, add ``env`` and remove
+    variables with ``unset_env``, for example a consultant profile without the
+    worker's push credentials. HalfWild passes these through; it enforces nothing."""
+    if "args" in route:
+        if not isinstance(route["args"], list) or not all(isinstance(a, str) for a in route["args"]):
+            raise Unavailable("profile args must be a list of strings")
+        config["args"] = list(route["args"])
+    unset = route.get("unset_env", [])
+    if not isinstance(unset, list) or not all(isinstance(n, str) for n in unset):
+        raise Unavailable("profile unset_env must be a list of names")
+    env = {k: v for k, v in config.get("env", {}).items() if k not in unset}
+    env.update(route.get("env", {}))
+    config["env"] = env
+    if unset:
+        config["unset_env"] = sorted(set(unset) - set(route.get("env", {})))
+
+
 def definition(conf, alias, legacy=False):
     profiles = conf.get("profiles", {})
     if alias in profiles and not legacy:
@@ -26,6 +44,7 @@ def definition(conf, alias, legacy=False):
         runtime = conf["agents"][adapter]
         auth_config = conf["auth_profiles"][route["auth"]]
         config = dict(runtime, profile=auth_config["profile"], named_route=True)
+        apply_overrides(config, route)
         if auth_config.get("exclusive") is True or auth_config.get("persist_claude_login") is True:
             # One turn at a time for CLIs that rotate a profile's refresh token.
             config["exclusive_profile"] = True
