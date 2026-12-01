@@ -68,20 +68,40 @@ The built-in trackers target github.com and gitlab.com by default. Set `host` on
 
 ## Named authentication profiles
 
-An authentication profile names a login directory (used as `HOME`) and a method: `subscription` (the default) or `api`. A subscription route rejects API-key and bearer-token environment settings so that it cannot silently bill an API account. Several routes can share one login.
+An authentication profile names a login directory and a method: `subscription` (the default) or `api`. The directory becomes the agent's `HOME`. A subscription route rejects API-key and bearer-token environment settings so that it cannot silently bill an API account. Several routes can share one login.
 
-Some CLIs rotate a login's refresh token on every use. Set `exclusive = true` on that authentication profile and HalfWild runs one turn at a time with it. (`persist_claude_login = true` from earlier versions means the same thing.)
+Set `exclusive = true` on an authentication profile only if the CLI cannot safely run several sessions on one login at the same time, for example because it rotates a refresh token on every use. HalfWild then runs one turn at a time with that login. (`persist_claude_login = true` from earlier versions means the same thing.)
 
 ### Separate logins
 
-To give HalfWild its own subscription login instead of yours, create a directory and sign the CLI in with it as `HOME`:
+Giving HalfWild its own subscription login keeps its usage and sign-in apart from your interactive sessions. Prefer to keep your normal `HOME` and point the CLI at a separate configuration directory, if the CLI has a variable for one:
 
-```sh
-install -d -m700 "$HOME/.config/halfwild/profiles/claude"
-HOME="$HOME/.config/halfwild/profiles/claude" claude   # complete the sign-in, then exit
+| CLI | Variable | Sign in once with |
+|---|---|---|
+| Claude Code | `CLAUDE_CONFIG_DIR` | `CLAUDE_CONFIG_DIR=DIR claude`, then `/login` |
+| Codex | `CODEX_HOME` | `CODEX_HOME=DIR codex login` |
+
+```toml
+[auth_profiles.halfwild-claude]
+method = "subscription"
+profile = "~"            # keep your own home, tools and dotfiles
+
+[agents.claude]
+command = ["claude"]
+args = ["--dangerously-skip-permissions"]
+
+[agents.claude.env]
+CLAUDE_CONFIG_DIR = "/home/you/.config/halfwild/profiles/claude"
 ```
 
-The same pattern works for `codex login`, `opencode auth login` and `agy`. Anything else the agent should have in that home, such as a Git credential helper or `gh` login, has to be set up there too.
+The variable can also go in a profile's `env`, so one CLI can serve several logins. Instructions and skills for that login live in the same directory: for Claude Code, a `CLAUDE.md` there (it can import your own with a line such as `@/home/you/.claude/CLAUDE.md`) and a `skills` directory.
+
+Pointing `profile` at a separate directory instead also works, and it is the only option for CLIs without such a variable. But the agent then gets that directory as `HOME`, so it no longer sees your Git configuration, credential helpers, CLI logins, secret-manager bootstrap files or anything else under your home. Each of those has to be set up again in that directory.
+
+```sh
+install -d -m700 "$HOME/.config/halfwild/profiles/opencode"
+HOME="$HOME/.config/halfwild/profiles/opencode" opencode auth login
+```
 
 ### Antigravity CLI
 
