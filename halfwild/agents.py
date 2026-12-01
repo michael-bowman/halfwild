@@ -402,7 +402,12 @@ def route_error(lines):
         raise Rejected("model unavailable")
     if "agent harness runtime" in message and "is unavailable" in message:
         raise Rejected("adapter runtime unavailable")
-    if any(
+    # Claude Code reports subscription limits as "Claude AI usage limit
+    # reached|EPOCH" or "You've hit your (session|weekly) limit · resets ...".
+    claude_limit = "usage limit reached" in message or re.search(
+        r"hit your (?:session |weekly |usage |opus |sonnet )?limit", message
+    )
+    if claude_limit or any(
         x in message
         for x in (
             "rate_limit_exceeded",
@@ -412,7 +417,7 @@ def route_error(lines):
         )
     ):
         reset = re.search(r"(?:retry.after|retry in)[^0-9]{0,8}(\d+)", message)
-        absolute = re.search(r"resets_at[^0-9]{0,8}(\d{10})", message)
+        absolute = re.search(r"(?:resets_at[^0-9]{0,8}|limit reached\|)(\d{10})", message)
         if absolute:
             import time
 
@@ -422,7 +427,7 @@ def route_error(lines):
         raise Rejected(
             "provider usage limit",
             delay,
-            account_limit="usage_limit" in message or "usage limit" in message,
+            account_limit=bool(claude_limit) or "usage_limit" in message or "usage limit" in message,
         )
 
 
