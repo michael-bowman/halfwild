@@ -313,6 +313,28 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(calls[0][1], "clone")
 
 
+class AdoptTests(unittest.TestCase):
+    def test_linked_git_worktree_is_adopted(self):
+        from halfwild import gitops
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            gitops.git(None, "init", "-q", "-b", "main", str(repo))
+            gitops.git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "seed")
+            tree = Path(tmp) / "tree"
+            gitops.git(repo, "worktree", "add", "-q", "-b", "old/7", str(tree))
+            (tree / "evidence.json").write_text("{}")
+            link = Path(tmp) / "workspaces" / "p" / "7"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(tree)
+            self.assertEqual(gitops.prepare(link, None, "main", "halfwild/7"), "reused")
+            self.assertTrue((link / "evidence.json").exists())
+            broken = Path(tmp) / "workspaces" / "p" / "8"
+            broken.symlink_to(Path(tmp) / "missing")
+            with self.assertRaisesRegex(RuntimeError, "does not lead to a usable repository"):
+                gitops.prepare(broken, None, "main", "halfwild/8")
+
+
 class TokenAndMigrationTests(unittest.TestCase):
     def test_token_command_is_cached(self):
         tracker.TOKENS.clear()

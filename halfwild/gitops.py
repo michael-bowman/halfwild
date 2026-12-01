@@ -63,16 +63,20 @@ def diagnostic(stderr):
 def prepare(work, tracker, base, branch):
     """The issue's persistent clone: reused as-is, or created on the issue branch.
 
-    A new clone continues the remote issue branch if it exists. A damaged
-    workspace is set aside, never deleted.
+    A new clone continues the remote issue branch if it exists. An existing
+    clone or git worktree, including one linked into place, is adopted as-is.
+    A damaged workspace is set aside, never deleted.
     """
     work = Path(work)
-    if (work / ".git").is_dir():
+    if (work / ".git").exists():
+        # A clone, or an existing worktree the operator placed (or linked) here.
         try:
             git(work, "rev-parse", "--git-dir")
             return "reused"
         except RuntimeError:
             pass
+    if work.is_symlink():
+        raise RuntimeError(f"workspace link {work} does not lead to a usable repository")
     if work.exists():
         work.rename(work.with_name(f"{work.name}.damaged-{int(time.time())}"))
     work.parent.mkdir(parents=True, exist_ok=True)
