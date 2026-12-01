@@ -34,7 +34,39 @@ def dependencies(body):
     return deps
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+MAX_WAIT = 30 * 86400  # longest timed wait an agent or operator may set
+
+
+def iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def parse_wait(value, now=None):
+    """A timed-wait deadline: ISO-8601 (UTC unless an offset is given) or +N[mhd].
+
+    Returns epoch seconds. Raises ValueError for anything unparseable, in the past
+    or more than MAX_WAIT ahead."""
+    import datetime
+
+    now = time.time() if now is None else now
+    text = str(value).strip()
+    relative = re.fullmatch(r"\+(\d+(?:\.\d+)?)([mhd])", text)
+    if relative:
+        ts = now + float(relative[1]) * {"m": 60, "h": 3600, "d": 86400}[relative[2]]
+    else:
+        try:
+            moment = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError(f"not an ISO-8601 time or +N[mhd]: {text[:40]!r}") from None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.timezone.utc)
+        ts = moment.timestamp()
+    if ts <= now:
+        raise ValueError(f"{iso(ts)} is not in the future")
+    if ts - now > MAX_WAIT:
+        raise ValueError(f"{iso(ts)} is more than {MAX_WAIT // 86400} days ahead")
+    return ts
 
 
 def backup(db, root, version):
@@ -102,6 +134,7 @@ class State:
                 ("turn_ended", "REAL"),
                 ("seen", "TEXT"),
                 ("closed_at", "REAL"),
+                ("not_before", "REAL"),
             ):
                 if name not in columns:
                     self.db.execute(f"alter table jobs add column {name} {kind}")
@@ -196,7 +229,7 @@ class State:
                 ),
             )
             self.db.execute(
-                "update jobs set phase='running',run=?,reason='',spec=json_set(spec,'$.woken',json('false')) where project=? and issue=?",
+                "update jobs set phase='running',run=?,reason='',not_before=null,spec=json_set(spec,'$.woken',json('false')) where project=? and issue=?",
                 (rid, j["project"], j["issue"]),
             )
             self.db.execute(
@@ -266,12 +299,29 @@ class State:
         self.db.execute("begin immediate")
         try:
             if not self.db.execute(
-                """update jobs set phase='waiting',reason='operator requeue',turns=0
-                   where project=? and issue=? and phase in ('held','handed_off','failed','done','cancelled')""",
+                """update jobs set phase='waiting',reason='operator requeue',turns=0,not_before=null
+                   where project=? and issue=? and (phase in ('held','handed_off','failed','done','cancelled')
+                   or (phase='waiting' and not_before is not null))""",
                 (project, issue),
             ).rowcount:
-                raise ValueError("only a held, handed-off, failed, done or cancelled item can be requeued")
+                raise ValueError("only a held, handed-off, failed, done, cancelled or timed-waiting item can be requeued")
             self.event(None, f"operator requeue {project}#{issue}: {reason[:180]}")
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def wait(self, project, issue, until, reason):
+        """Operator decision: park an idle item until a time; a new comment still wakes it."""
+        self.db.execute("begin immediate")
+        try:
+            if not self.db.execute(
+                """update jobs set phase='waiting',not_before=?,reason=?,turns=0,turn_ended=?
+                   where project=? and issue=? and phase in ('held','handed_off','waiting','queued')""",
+                (until, f"timed wait until {iso(until)}: {' '.join(reason.split())[:300]}", time.time(), project, issue),
+            ).rowcount:
+                raise ValueError("only a held, handed-off, waiting or queued item can be given a timed wait")
+            self.event(None, f"operator timed wait {project}#{issue} until {iso(until)}: {reason[:160]}")
             self.db.commit()
         except BaseException:
             self.db.rollback()
@@ -291,6 +341,7 @@ class State:
         phases = {
             "done": "handed_off",
             "continue": "queued",
+            "wait": "waiting",
             "held": "held",
             "blocked": "waiting",
             "failed": "failed",
@@ -311,7 +362,7 @@ class State:
                     "select route from assignments where run=?", (rid,)
                 ).fetchone()
                 route = json.loads(assignment[0]) if assignment else {}
-                if status in ("done", "continue", "held", "blocked", "consult") and route:
+                if status in ("done", "continue", "wait", "held", "blocked", "consult") and route:
                     self.db.execute(
                         """insert or ignore into job_routes select project,issue,?
                                     from runs where id=? and role='worker'""",
@@ -382,8 +433,9 @@ class State:
                     """update jobs set phase=case when phase='draining' then ? else ? end,
                     reason=case when phase='draining' then reason || '; original run retained: ' || ? else ? end,
                     waits=?, checkpoint=coalesce(nullif(?, ''),checkpoint),
-                    turns=case when ?='continue' then turns+1 when ? in ('done','held','blocked') then 0 else turns end,
-                    turn_ended=case when ? in ('done','continue','held','blocked','consult') then ? else turn_ended end,
+                    turns=case when ?='continue' then turns+1 when ? in ('done','held','blocked','wait') then 0 else turns end,
+                    turn_ended=case when ? in ('done','continue','wait','held','blocked','consult') then ? else turn_ended end,
+                    not_before=?,
                     seen=coalesce(?, seen)
                     where run=?""",
                     (
@@ -397,6 +449,7 @@ class State:
                         status,
                         status,
                         time.time(),
+                        result.get("not_before") if status == "wait" else None,
                         result.get("seen"),
                         rid,
                     ),

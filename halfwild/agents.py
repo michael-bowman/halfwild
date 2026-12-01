@@ -94,6 +94,8 @@ def prompt(job):
         "the turn (the last report wins):",
         f"  {report} --status done              your part is finished (issue closed, or a review is waiting on people)",
         f"  {report} --status continue --checkpoint \"...\"   you want another turn; the checkpoint is passed back to you",
+        f"  {report} --status continue --not-before TIME --reason \"...\"   real time must pass first (a billing window, "
+        "propagation, a scheduled event): resume at TIME (ISO-8601 UTC or +48h); do not use blocked or your own timers for this",
         f"  {report} --status blocked --reason \"...\"        you need the owner; explain on the issue yourself as well",
         f"  {report} --depends-on N --reason \"...\"          wait until tracker issue #N is closed, then resume",
     ]

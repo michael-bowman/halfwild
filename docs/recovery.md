@@ -13,7 +13,7 @@ HalfWild uses its own private state directory (default `~/.local/state/halfwild`
 | Phase | Meaning | Operator action |
 |---|---|---|
 | `queued`, `running` | Waiting for a slot, or a worker is active | None |
-| `waiting` | Dependency, route hold, consultation, or the selection label was removed | Usually none; `explain` shows the reason |
+| `waiting` | Dependency, timed wait, route hold, consultation, or the selection label was removed | Usually none; `explain` shows the reason and, for a timed wait, `not_before` |
 | `handed_off` | The agent reported `done`; the issue is still open (for example, a review awaits people) | Close the issue, or comment on it if more work is needed |
 | `held` | The agent is blocked, reached `max_turns`, ran out of consultations, or ended without a status | Comment on the issue (that wakes it), or `halfwild requeue PROJECT ISSUE --reason "..."` |
 | `done` | Closed on the tracker | None |
@@ -28,6 +28,10 @@ New non-system comments or a changed title or description after a turn ended wak
 For an uncertain run, inspect the original worker, `agent.log` and the tracker (branch `halfwild/N`, reviews, issue comments). When the original execution has ended, stop the controller and run `halfwild resolve RUN agent --confirmed-absent "evidence reference"`. This preserves the old identity, records the decision and permits a new turn, which continues the agent's pushed branch if there is one.
 
 `max_turns` (1 to 50, default 5) limits consecutive `continue` turns per issue. `halfwild requeue` resets the count.
+
+## Timed waits
+
+When work has to wait for real time to pass, the agent reports `halfwild report --status continue --not-before TIME --reason "..."` (TIME is ISO-8601, UTC unless an offset is given, or `+N` with `m`, `h` or `d`; at most 30 days ahead). The issue moves to `waiting` with the reason `timed wait until TIME: ...`, its slot is released, no notification is sent, and the next tick after TIME queues the issue again with its checkpoint and conversation. A timed wait resets the consecutive-turn count like any other pause, so a long wait never exhausts `max_turns`. New issue activity wakes it early; the hold label keeps it asleep; `halfwild requeue PROJECT ISSUE --reason "..."` ends it now. Operators can set one themselves with `halfwild wait PROJECT ISSUE --until TIME --reason "..."` on an idle (held, handed-off, waiting or queued) issue. The wait is stored in the database and survives controller restarts. Use `blocked` only when a person has to act.
 
 ## Routing and consultation
 

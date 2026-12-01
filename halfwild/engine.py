@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from . import agents, gitops, routes
-from .state import State, dependencies
+from .state import State, dependencies, iso, parse_wait
 from .tracker import Failure, Tracker, identity
 
 # Project settings from 0.3, when HalfWild edited, tested and merged itself.
@@ -256,6 +256,18 @@ def finish_reply(s, rid, data, reply):
             "done",
             {"reason": "agent reported done; waiting for the tracker to close the issue", "checkpoint": checkpoint},
         )
+    elif status == "continue" and reply.get("not_before") not in (None, ""):
+        # A timed wait: real time has to pass (a billing window, propagation, a
+        # scheduled event). The slot is released, nobody is notified, and the
+        # issue resumes on its own once the time passes or on new issue activity.
+        why = " ".join(str(reply.get("reason") or "agent waiting for a time").split())[:300]
+        try:
+            until = parse_wait(reply["not_before"], data.get("now"))
+        except ValueError as exc:
+            fin("held", {"reason": f"agent reported an invalid wait time: {exc}"[:300], "checkpoint": checkpoint})
+            return
+        fin("wait", {"reason": f"timed wait until {iso(until)}: {why}", "checkpoint": checkpoint,
+                     "not_before": until})
     elif status == "continue":
         limit = data.get("project", {}).get("max_turns", 5)
         row = s.db.execute("select turns from jobs where run=?", (rid,)).fetchone()
@@ -388,7 +400,7 @@ class Engine:
                     n = issue["number"]
                     seen.add(n)
                     current = self.state.db.execute(
-                        "select phase,turn_ended,seen from jobs where project=? and issue=?", (name, n)
+                        "select phase,turn_ended,seen,not_before,reason from jobs where project=? and issue=?", (name, n)
                     ).fetchone()
                     labels = issue["labels"]
                     hold = p.get("hold_label", "halfwild:blocked")
@@ -410,6 +422,21 @@ class Engine:
                         self.state.event(None, f"{name}#{n} woken by new issue activity")
                     elif current and current["phase"] not in ("waiting", "queued"):
                         continue
+                    timed = ""
+                    if current and current["phase"] == "waiting" and current["not_before"]:
+                        if current["not_before"] <= time.time():
+                            self.state.db.execute(
+                                "update jobs set not_before=null where project=? and issue=?", (name, n)
+                            )
+                            self.state.event(None, f"{name}#{n} timed wait ended")
+                        elif hold not in labels and self.has_activity(tracker, issue, current):
+                            woken = True
+                            self.state.db.execute(
+                                "update jobs set not_before=null,turns=0 where project=? and issue=?", (name, n)
+                            )
+                            self.state.event(None, f"{name}#{n} woken early from a timed wait by new issue activity")
+                        else:
+                            timed = current["reason"] or f"timed wait until {iso(current['not_before'])}"
                     previous = self.state.db.execute(
                         "select spec from jobs where project=? and issue=?", (name, n)
                     ).fetchone()
@@ -506,6 +533,8 @@ class Engine:
                         reason = str(exc)
                     if hold in labels:
                         reason = "tracker hold"
+                    if not reason and timed:
+                        reason = timed
                     if not reason:
                         try:
                             deps = dependencies(issue["body"])
