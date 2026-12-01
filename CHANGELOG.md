@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.2
+
+### Documentation
+- Separate agent logins: keep your own `HOME` and select the login with the CLI's configuration-directory variable (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) in the agent's or profile's `env`. A separate `HOME` still works but hides the operator's Git setup, credential helpers and other tools from the agent, which is now stated. `exclusive` is described as needed only for CLIs that cannot share one login concurrently.
+
 ## 0.6.1
 
 ### Fixed
