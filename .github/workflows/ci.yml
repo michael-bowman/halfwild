@@ -22,12 +22,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Install bubblewrap
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -yq bubblewrap
-          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Model-free test suite
         run: python -m unittest discover -s tests -v
       - name: Clean install and restart demo

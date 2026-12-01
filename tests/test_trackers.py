@@ -44,49 +44,6 @@ class TrackerTests(unittest.TestCase):
             self.assertEqual(next(t.issues())["number"], 2)
         self.assertIn("group%2Fsub%2Ffixture", t.base)
 
-    @patch.dict("os.environ", {"TEST_TOKEN": "stand-in"})
-    def test_pull_request_link_and_note_endpoints(self):
-        for kind in ("github", "gitlab"):
-            t = Tracker(
-                dict(tracker=kind, repo="owner/fixture", token_env="TEST_TOKEN")
-            )
-            with patch.object(
-                t, "call", return_value={"html_url": "review", "web_url": "review"}
-            ) as req:
-                self.assertEqual(t.create_pr("fix", "main", 17, "Handle empty input"), "review")
-                sent = req.call_args.args[2]
-                self.assertEqual(sent["title"], "Fix #17: Handle empty input")
-                self.assertTrue(sent["body" if t.gh else "description"].startswith("Closes #17\n"))
-            self.assertEqual(
-                t.notes(17), "/issues/17/" + ("comments" if t.gh else "notes")
-            )
-
-    def test_failed_tracker_read_cannot_be_used_as_absence(self):
-        with TemporaryDirectory() as root:
-            e = Engine({}, root)
-
-            def failed():
-                raise Failure(503)
-
-            with self.assertRaises(Failure):
-                e.effect("run", "review", failed, lambda: self.fail("unexpected write"))
-            self.assertEqual(
-                e.state.db.execute("select count(*) from effects").fetchone()[0], 0
-            )
-
-    def test_rate_limited_write_can_be_reconciled_then_retried(self):
-        with TemporaryDirectory() as root:
-            e = Engine({}, root)
-
-            def limited():
-                raise Failure(429, 60)
-
-            with self.assertRaises(Failure):
-                e.effect("run", "review", lambda: None, limited)
-            self.assertEqual(
-                e.effect("run", "review", lambda: None, lambda: "url"), "url"
-            )
-
     def test_aliases_cannot_evade_per_repo_limit(self):
         with TemporaryDirectory() as root:
             p = {"repo": "org/repo", "tracker": "github"}
@@ -136,14 +93,41 @@ class RateLimitTests(unittest.TestCase):
         self.assertEqual((caught.exception.status, caught.exception.retry_after), (429, 7))
 
 
+class ReadOnlyTracker(unittest.TestCase):
+    def test_tracker_client_has_no_write_operations(self):
+        for name in ("create_pr", "create_note", "merge", "close_issue", "check_merge"):
+            self.assertFalse(hasattr(Tracker, name), name)
+
+
+class Workspace(unittest.TestCase):
+    def prepare(self, remote_branches):
+        from halfwild import gitops
+
+        calls = []
+
+        def git(repo, *args, tracker=None):
+            calls.append(args)
+            if args[:2] == ("branch", "-r"):
+                return remote_branches
+            return "sha"
+
+        t = type("T", (), dict(host="gitlab.com", repo="team/app"))()
+        with patch.object(gitops, "git", git):
+            gitops.prepare("/run/work", t, "main", "halfwild/7")
+        return calls
+
+    def test_new_issue_branches_from_base(self):
+        calls = self.prepare("")
+        self.assertEqual(calls[0][:3], ("clone", "--branch", "main"))
+        self.assertEqual(calls[0][3], "https://gitlab.com/team/app.git")
+        self.assertIn(("checkout", "-q", "-b", "halfwild/7"), calls)
+
+    def test_existing_issue_branch_is_continued(self):
+        calls = self.prepare("  origin/halfwild/7")
+        self.assertIn(("checkout", "-q", "-B", "halfwild/7", "origin/halfwild/7"), calls)
+
+
 class GitMessages(unittest.TestCase):
-    def test_subject_is_one_bounded_line(self):
-        from halfwild.gitops import subject
-
-        self.assertEqual(subject(3, ""), "Fix #3")
-        self.assertEqual(subject(3, "  Handle\n empty   input "), "Fix #3: Handle empty input")
-        self.assertLessEqual(len(subject(3, "x" * 300)), 100)
-
     def test_git_diagnostic_drops_hints_and_credentials(self):
         from halfwild.gitops import diagnostic
 
@@ -166,14 +150,9 @@ class SelfHostedTests(unittest.TestCase):
         self.assertEqual(base(tracker="gitlab", host="gitlab.example.edu:8443"), "https://gitlab.example.edu:8443/api/v4/projects/team%2Fapp")
 
     @patch.dict("os.environ", {"TEST_TOKEN": "stand-in"})
-    def test_review_urls_and_git_user_follow_the_host(self):
+    def test_git_user_and_host_follow_the_tracker(self):
         t = Tracker(dict(tracker="gitlab", host="git.example.edu", repo="team/app", token_env="TEST_TOKEN"))
-        self.assertEqual(t.git_user, "oauth2")
-        with patch.object(t, "call", return_value={}):
-            path, _ = t.review("https://git.example.edu/team/app/-/merge_requests/4")
-        self.assertEqual(path, "/merge_requests/4")
-        with self.assertRaises(ValueError):
-            t.review("https://gitlab.com/team/app/-/merge_requests/4")
+        self.assertEqual((t.git_user, t.host), ("oauth2", "git.example.edu"))
 
     def test_hosts_are_validated_and_default_identity_is_unchanged(self):
         from halfwild.tracker import identity

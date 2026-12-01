@@ -50,13 +50,25 @@ class Upgrade(unittest.TestCase):
                 ),
                 ("[5]", "preserved"),
             )
-            s.finish("old", "ready", {"commit": "verified"})
+            s.finish("old", "done", {"reason": "handed off"})
             s.db.close()
             reopened = State(d)
             self.assertEqual(
                 reopened.db.execute("select phase from jobs where issue=1").fetchone()[
                     0
                 ],
-                "publishing",
+                "handed_off",
             )
             reopened.db.close()
+
+    def test_v03_publication_phases_are_held_for_the_operator(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = State(d)
+            for n, phase in [(1, "publishing"), (2, "merging"), (3, "review")]:
+                s.db.execute("insert into jobs(project,issue,phase,reason,spec) values('a',?,?,'','{}')", (n, phase))
+            s.db.close()
+            s = State(d)
+            phases = dict(s.db.execute("select issue,phase from jobs"))
+            self.assertEqual(phases, {1: "held", 2: "held", 3: "handed_off"})
+            self.assertIn("0.3 publication", s.db.execute("select reason from jobs where issue=1").fetchone()[0])
+            s.db.close()

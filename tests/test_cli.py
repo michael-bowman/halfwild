@@ -17,6 +17,7 @@ class DoctorTests(unittest.TestCase):
                 agents=dict(
                     codex=dict(profile=os.path.join(tmp, "missing"), command=["/usr/bin/true"]),
                     claude=dict(profile=tmp, command=["/usr/bin/echo"]),
+                    opencode=dict(command=[os.path.join(tmp, "no-such-cli")]),
                 ),
             )
             out = io.StringIO()
@@ -26,21 +27,17 @@ class DoctorTests(unittest.TestCase):
             text = out.getvalue()
             self.assertEqual(code, 1)
             self.assertIn("FAIL  project app: missing setting or environment variable 'HALFWILD_ABSENT'", text)
-            if shutil.which("bwrap"):
-                self.assertIn("FAIL  agent codex (codex): missing private profile", text)
-                self.assertIn("ok    agent claude (claude)", text)
-            self.assertIn("problem(s) found", text)
+            self.assertIn("FAIL  agent codex (codex): configured login profile unavailable", text)
+            self.assertIn("ok    agent claude (claude)", text)
+            self.assertIn("FAIL  agent opencode (opencode): CLI did not start", text)
+            self.assertTrue(text.endswith("3 problem(s) found.\n"), text)
 
-    def test_missing_bubblewrap_still_reports_a_summary(self):
-        real = shutil.which
+    def test_clean_configuration_passes(self):
         out = io.StringIO()
-        with patch("shutil.which", lambda tool: None if tool == "bwrap" else real(tool)), contextlib.redirect_stdout(out):
-            code = doctor({"agents": {"codex": {"profile": "/nonexistent"}}})
-        text = out.getvalue()
-        self.assertEqual(code, 1)
-        self.assertIn("FAIL  bwrap: not on PATH", text)
-        self.assertIn("Install bubblewrap to check agent CLIs.", text)
-        self.assertTrue(text.endswith("1 problem(s) found.\n"), text)
+        with contextlib.redirect_stdout(out):
+            code = doctor({"agents": {"codex": {"command": ["/usr/bin/echo"]}}})
+        self.assertEqual(code, 0 if shutil.which("git") else 1)
+        self.assertNotIn("bwrap", out.getvalue())
 
 
 class StatusTableTests(unittest.TestCase):

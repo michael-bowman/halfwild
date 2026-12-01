@@ -5,6 +5,8 @@ Antigravity event shapes are copied from Antigravity CLI 1.5.20 stream-json outp
 
 import json
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from halfwild import agents
 from halfwild.routes import Rejected
@@ -32,21 +34,16 @@ def result(status, response="", error=None):
 
 
 class AntigravityAdapter(unittest.TestCase):
-    def test_invocation_reads_prompt_from_stdin_without_slash_commands(self):
-        argv = agents.invocation("antigravity", {"command": ["/opt/bin/agy"]}, "gemini-3.8-flash-medium", "rid")
+    def test_invocation_reads_prompt_from_stdin(self):
+        argv = agents.invocation("antigravity", {"command": ["/opt/bin/agy"]}, "gemini-3.8-flash-medium", "rid", "/run/request.txt")
         self.assertEqual(argv[0], "/opt/bin/agy")
         self.assertEqual(argv[-2:], ["-p", "-"])
-        self.assertIn("--disable-slash-commands", argv)
         self.assertEqual(argv[argv.index("--model") + 1], "gemini-3.8-flash-medium")
         self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
-        self.assertNotIn("--dangerously-skip-permissions", argv)
         self.assertIn("antigravity", agents.STDIN_ADAPTERS)
 
-    def test_default_command_and_sandbox_environment(self):
-        self.assertEqual(agents.invocation("antigravity", {}, "m", "rid")[0], "antigravity")
-        env = agents.ADAPTER_ENV["antigravity"]
-        self.assertEqual(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
-        self.assertEqual(env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "1")
+    def test_default_command(self):
+        self.assertEqual(agents.invocation("antigravity", {}, "m", "rid", "r")[0], "antigravity")
 
     def test_init_event_acknowledges_acceptance(self):
         self.assertTrue(agents.acknowledged(json.loads(INIT)))
@@ -90,51 +87,93 @@ class DecodeRobustness(unittest.TestCase):
 
 class ReplyParsing(unittest.TestCase):
     def test_plain_and_fenced_objects(self):
-        self.assertEqual(agents.parse_reply('{"edits":[]}'), {"edits": []})
-        self.assertEqual(agents.parse_reply('```json\n{"edits":[]}\n```'), {"edits": []})
+        self.assertEqual(agents.parse_reply('{"status":"done"}'), {"status": "done"})
+        self.assertEqual(agents.parse_reply('```json\n{"status":"done"}\n```'), {"status": "done"})
 
-    def test_object_wrapped_in_prose_is_recovered(self):
-        text = 'Here is the fix:\n{"edits":[{"path":"a.py","before":"x = 1","after":"x = 2"}]}\nDone.'
-        self.assertEqual(agents.parse_reply(text)["edits"][0]["after"], "x = 2")
+    def test_status_after_prose_is_recovered(self):
+        text = 'Pushed the fix and opened !12.\n{"status":"done"}'
+        self.assertEqual(agents.parse_reply(text), {"status": "done"})
 
-    def test_braces_in_prose_are_ignored(self):
-        text = 'I used {curly} notes. {"depends_on":[3],"reason":"needs #3"}'
+    def test_last_status_object_wins_and_unrelated_braces_are_ignored(self):
+        text = 'I tried {curly} notes and {"status":"continue"} earlier. {"depends_on":[3],"reason":"needs #3"}'
         self.assertEqual(agents.parse_reply(text)["depends_on"], [3])
 
-    def test_ambiguous_or_missing_objects_are_invalid(self):
-        with self.assertRaises(agents.InvalidReply):
-            agents.parse_reply("no json here")
-        with self.assertRaises(agents.InvalidReply):
-            agents.parse_reply('{"edits":[]} or maybe {"depends_on":[2]}')
-        with self.assertRaises(agents.InvalidReply):
-            agents.parse_reply('{"unrelated": true} trailing words')
+    def test_missing_status_is_invalid(self):
+        for text in ("no json here", '{"unrelated": true} trailing words'):
+            with self.subTest(text=text), self.assertRaises(agents.InvalidReply):
+                agents.parse_reply(text)
 
 
-class EditContract(unittest.TestCase):
+class Assignment(unittest.TestCase):
+    JOB = dict(number=7, title="Rotate the API key", description="Rotate it in Cloudflare.", repo="team/app",
+               base="main", branch="halfwild/7")
+
+    def test_prompt_hands_over_the_issue_without_restricting_it(self):
+        text = agents.prompt(dict(self.JOB, checkpoint="halfway", closed_dependencies=[3]))
+        for expected in ("#7", "team/app", "halfwild/7", "Rotate it in Cloudflare.", "halfway", "#3",
+                         '"status":"done"', "does not inspect, test or publish"):
+            self.assertIn(expected, text)
+        self.assertNotIn("consult", text)
+        self.assertIn('"consult"', agents.prompt(dict(self.JOB, ladder=["expert"])))
+
+    def test_operator_args_are_passed_through(self):
+        cfg = {"command": ["codex"], "args": ["--dangerously-bypass-approvals-and-sandbox"]}
+        argv = agents.invocation("codex", cfg, "m", "rid", "r")
+        self.assertEqual(argv, ["codex", "exec", "--json", "-m", "m", "--dangerously-bypass-approvals-and-sandbox", "-"])
+        claude = agents.invocation("claude", {"args": ["--dangerously-skip-permissions"]}, "m", "rid", "r")
+        self.assertIn("--dangerously-skip-permissions", claude)
+        for flag in ("--tools", "--safe-mode", "--strict-mcp-config"):
+            self.assertNotIn(flag, claude)
+        opencode = agents.invocation("opencode", {}, "m", "rid", "/run/request.txt")
+        self.assertEqual(opencode[opencode.index("--file") + 1], "/run/request.txt")
+
+    def test_environment_is_the_operators_with_profile_home(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as profile, patch.dict(os.environ, {"HALFWILD_PROBE": "1"}):
+            env = agents.environment({"profile": profile, "env": {"EXTRA": 2}})
+            self.assertEqual(env["HOME"], str(Path(profile).resolve()))
+            self.assertEqual((env["HALFWILD_PROBE"], env["EXTRA"]), ("1", "2"))
+            self.assertEqual(agents.environment({})["HOME"], os.environ["HOME"])
+        with self.assertRaises(Rejected):
+            agents.environment({"profile": "/nonexistent/halfwild"})
+
+
+class RunAgent(unittest.TestCase):
     def setUp(self):
         import tempfile
-        from pathlib import Path
 
         self.tmp = tempfile.TemporaryDirectory()
-        self.work = Path(self.tmp.name)
-        (self.work / "a.py").write_text("name = 'caf\u00e9'\n", encoding="utf-8")
+        self.addCleanup(self.tmp.cleanup)
+        self.work = Path(self.tmp.name) / "work"
+        self.work.mkdir()
 
-    def tearDown(self):
-        self.tmp.cleanup()
+    def fake(self, script, **cfg):
+        import sys
 
-    def test_malformed_edits_are_rejected_with_a_clear_reason(self):
-        for edits in ([None], [{"path": "a.py", "before": "x"}], [{"path": "a.py", "before": 1, "after": "y"}]):
-            with self.subTest(edits=edits), self.assertRaisesRegex(ValueError, "string path, before and after"):
-                agents.apply(self.work, ["*.py"], edits)
+        return dict(cfg, command=[sys.executable, "-c", script])
 
-    def test_utf8_sources_round_trip(self):
-        agents.apply(self.work, ["*.py"], [{"path": "a.py", "before": "caf\u00e9", "after": "na\u00efve"}])
-        self.assertEqual((self.work / "a.py").read_text(encoding="utf-8"), "name = 'na\u00efve'\n")
+    def test_agent_runs_in_the_workspace_with_full_access(self):
+        script = (
+            "import json,os,pathlib,sys; pathlib.Path('made-by-agent').write_text(os.getcwd());"
+            "print(json.dumps({'type':'thread.started'}));"
+            "print(json.dumps({'item':{'type':'agent_message','text':'did it {\\\"status\\\":\\\"done\\\"}'}}))"
+        )
+        acks = []
+        with patch.object(agents, "invocation", lambda kind, cfg, model, rid, req: cfg["command"]):
+            reply = agents.run_agent("codex", self.fake(script), "m", "rid", self.work, "do it", lambda: acks.append(1), lambda: None)
+        self.assertEqual(reply, {"status": "done"})
+        self.assertEqual((self.work / "made-by-agent").read_text(), str(self.work))
+        self.assertEqual(acks, [1])
+        self.assertTrue((self.work.parent / "agent.log").read_text())
+        self.assertEqual((self.work.parent / "request.txt").read_text(), "do it")
 
-    def test_non_utf8_context_is_reported(self):
-        (self.work / "b.py").write_bytes(b"\xff\xfe")
-        with self.assertRaisesRegex(ValueError, "not UTF-8: b.py"):
-            agents.files(self.work, ["*.py"])
+    def test_agent_timeout_is_reported_as_a_timeout(self):
+        script = "import json,time; print(json.dumps({'type':'system'}), flush=True); time.sleep(30)"
+        with patch.object(agents, "invocation", lambda kind, cfg, model, rid, req: cfg["command"]):
+            with self.assertRaisesRegex(RuntimeError, "exceeded the 1s agent timeout"):
+                agents.run_agent("claude", self.fake(script, timeout=1), "m", "rid", self.work, "x", lambda: None, lambda: None)
 
 
 if __name__ == "__main__":
