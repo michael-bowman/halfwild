@@ -158,9 +158,6 @@ def table(rows):
 
 def doctor(cfg):
     """Check host tools, tracker access and every configured agent; report all results."""
-    from .routes import definition
-    from .sandbox import command
-
     failures = 0
 
     def report(ok, label, detail=""):
@@ -178,9 +175,19 @@ def doctor(cfg):
             report(False, "project " + name, f"missing setting or environment variable {exc}")
         except Exception as exc:
             report(False, "project " + name, str(exc)[:160] or type(exc).__name__)
-    if not shutil.which("bwrap"):
+    if shutil.which("bwrap"):
+        check_agents(cfg, report)
+    else:
         print("Install bubblewrap to check agent CLIs.")
-        return 1
+    print(f"{failures} problem(s) found." if failures else "All checks passed.")
+    return 1 if failures else 0
+
+
+def check_agents(cfg, report):
+    """Start every configured agent CLI inside the sandbox and report its version."""
+    from .routes import definition
+    from .sandbox import command
+
     configured = [(name, name, agent) for name, agent in cfg.get("agents", {}).items() if "profile" in agent]
     for name in cfg.get("profiles", {}):
         try:
@@ -194,7 +201,7 @@ def doctor(cfg):
             report(True, "sandbox", "bubblewrap namespaces available")
         except Exception as exc:
             report(False, "sandbox", "bubblewrap could not start: " + type(exc).__name__)
-            return 1
+            return
         for name, adapter, a in configured:
             profile = Path(a["profile"]).expanduser()
             if not profile.is_dir():
@@ -213,8 +220,6 @@ def doctor(cfg):
                 report(True, f"agent {name} ({adapter})", version.strip().splitlines()[-1][:120] if version.strip() else "")
             except Exception as exc:
                 report(False, f"agent {name} ({adapter})", f"CLI did not start: {type(exc).__name__}")
-    print(f"{failures} problem(s) found." if failures else "All checks passed.")
-    return 1 if failures else 0
 
 
 def main():

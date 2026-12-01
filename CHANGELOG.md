@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+### Fixed
+- `doctor` prints its summary line when bubblewrap is missing or cannot start, instead of stopping after the bubblewrap notice.
+
 ## 0.3.0
 
 ### Added

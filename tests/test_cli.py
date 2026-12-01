@@ -31,6 +31,17 @@ class DoctorTests(unittest.TestCase):
                 self.assertIn("ok    agent claude (claude)", text)
             self.assertIn("problem(s) found", text)
 
+    def test_missing_bubblewrap_still_reports_a_summary(self):
+        real = shutil.which
+        out = io.StringIO()
+        with patch("shutil.which", lambda tool: None if tool == "bwrap" else real(tool)), contextlib.redirect_stdout(out):
+            code = doctor({"agents": {"codex": {"profile": "/nonexistent"}}})
+        text = out.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL  bwrap: not on PATH", text)
+        self.assertIn("Install bubblewrap to check agent CLIs.", text)
+        self.assertTrue(text.endswith("1 problem(s) found.\n"), text)
+
 
 class StatusTableTests(unittest.TestCase):
     def test_table_lists_each_issue_on_one_line(self):
