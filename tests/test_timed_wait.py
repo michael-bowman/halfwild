@@ -185,3 +185,34 @@ class Migration(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OperatorCommandsWhileRunning(unittest.TestCase):
+    """requeue, wait and reroute work while a controller holds controller.lock."""
+
+    def test_commands_do_not_need_the_controller_lock(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as d:
+            s = State(d)
+            s.db.execute("insert into jobs(project,issue,phase,reason,spec) values('p',1,'held','x','{}')")
+            s.db.close()
+            env = dict(os.environ, PYTHONPATH=str(ROOT))
+            cli = [sys.executable, "-m", "halfwild", "--root", d]
+            with open(Path(d) / "controller.lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a running controller
+                waited = subprocess.run(cli + ["wait", "p", "1", "--until", "+2h", "--reason", "window"],
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(waited.returncode, 0, waited.stderr)
+                self.assertIn("waits until", waited.stdout)
+                requeued = subprocess.run(cli + ["requeue", "p", "1", "--reason", "now"],
+                                          env=env, capture_output=True, text=True)
+                self.assertEqual(requeued.returncode, 0, requeued.stderr)
+                again = subprocess.run(cli + ["requeue", "p", "1", "--reason", "twice"],
+                                       env=env, capture_output=True, text=True)
+                self.assertNotEqual(again.returncode, 0)
+                self.assertIn("halfwild requeue:", again.stderr)
+                self.assertNotIn("Traceback", again.stderr)
+                bad = subprocess.run(cli + ["wait", "p", "1", "--until", "yesterday", "--reason", "x"],
+                                     env=env, capture_output=True, text=True)
+                self.assertIn("halfwild wait:", bad.stderr)
