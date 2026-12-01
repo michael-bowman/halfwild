@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -77,7 +78,8 @@ class Tracker:
             s in (".", "..") for s in self.repo.split("/")
         ):
             raise ValueError("expected owner/repository")
-        self.token = os.environ[project["token_env"]]
+        self.token_command = project.get("token_command")
+        self.token = token(project)
         self.host = host(project)
         self.git_user = "x-access-token" if self.gh else "oauth2"
         if self.gh:
@@ -120,6 +122,12 @@ class Tracker:
             delay = rate_limit_delay(exc.code, exc.headers, body)
             if delay is not None:
                 raise Failure(429, delay) from None
+            if exc.code in (401, 403) and self.token_command and not getattr(self, "_refreshed", False):
+                # A rotated or expired token: fetch a fresh one once and retry.
+                TOKENS.pop(json.dumps(self.token_command), None)
+                self.token = token({"token_command": self.token_command})
+                self._refreshed = True
+                return self.call(path, method, data)
             raise Failure(exc.code, 60) from None
         if len(raw) > 8 * 1024 * 1024:
             raise ValueError("oversize tracker response")
@@ -145,7 +153,55 @@ class Tracker:
                 title=i["title"],
                 body=i.get("body" if self.gh else "description") or "",
                 labels=[v["name"] if isinstance(v, dict) else v for v in i["labels"]],
+                updated_at=epoch(i.get("updated_at")),
             )
 
     def closed(self, n):
         return self.call("/issues/" + str(n))["state"] == "closed"
+
+    def activity(self, n, since):
+        """Whether issue ``n`` has a non-system comment created or edited after ``since``."""
+        if self.gh:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))
+            rows = self.call(f"/issues/{n}/comments?" + urllib.parse.urlencode(dict(since=stamp, per_page=100)))
+        else:
+            rows = self.call(f"/issues/{n}/notes?sort=desc&order_by=updated_at&per_page=50")
+        return any(
+            not row.get("system")
+            and max(epoch(row.get("created_at")) or 0, epoch(row.get("updated_at")) or 0) > since
+            for row in rows or []
+        )
+
+
+TOKENS = {}
+TOKEN_TTL = 3600
+
+
+def token(project):
+    """Tracker token from ``token_command`` (cached) or the ``token_env`` variable."""
+    command = project.get("token_command")
+    if not command:
+        return os.environ[project["token_env"]]
+    if not (isinstance(command, list) and command and all(isinstance(x, str) for x in command)):
+        raise ValueError("token_command must be a command as a list of strings")
+    key = json.dumps(command)
+    cached = TOKENS.get(key)
+    if cached and cached[1] > time.monotonic():
+        return cached[0]
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    value = result.stdout.decode().strip()
+    if result.returncode or not value:
+        raise ValueError(f"token_command failed (exit {result.returncode})")
+    TOKENS[key] = (value, time.monotonic() + TOKEN_TTL)
+    return value
+
+
+def epoch(value):
+    if not value:
+        return None
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None

@@ -6,13 +6,20 @@ tracker = "gitlab" # or "github"
 # host = "gitlab.example.edu" # self-hosted GitLab or GitHub Enterprise Server
 repo = "your-group/your-project"
 token_env = "HALFWILD_TRACKER_TOKEN" # read access is enough for HalfWild itself
+# token_command = ["bws-get", "GITLAB_TOKEN"] # or fetch it from a secret manager
 base = "main"
 label = "halfwild"
 agent = "codex"
 max_turns = 5 # consecutive "continue" turns before the issue is held
+# hold_label = "halfwild:blocked"
+# instructions = "docs/agents.md" # mentioned in every assignment
+# workspace_retention_days = 7
+
+# notify = ["/path/to/examples/notify-telegram.sh"]
 
 [agents.codex]
 model = "your-account-model"
+reasoning = "medium" # optional: low, medium, high or xhigh; unset uses the CLI default
 command = ["codex"]
 # The agent runs in your environment. Grant it whatever access the work needs:
 args = ["--dangerously-bypass-approvals-and-sandbox"]

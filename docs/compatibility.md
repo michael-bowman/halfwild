@@ -1,5 +1,9 @@
 # Compatibility
 
+## v0.5.0
+
+Session resume was checked against the real CLIs before release: Codex CLI resumed a thread by the `thread_id` from its `thread.started` event, and Claude Code resumed a session by the ID HalfWild assigned; both recalled a word from the previous turn. Process custody, deadlines, reports, wake, routing knobs and migrations are covered by the deterministic suite. Live results from running HalfWild's own backlog on the maintainer's projects are recorded below as they accumulate.
+
 ## v0.4.0: dispatcher only
 
 v0.4.0 changes what an agent turn is: the agent now does the issue's work itself and reports a status. The deterministic suite covers scheduling, dependencies, routes, consultations, restarts, statuses, turn limits, tracker closure and the 0.1 and 0.3 database upgrades, and a test runs a stand-in CLI in the workspace through the real launcher. **No live agent or tracker runs have been recorded for this version yet.** The v0.2.0 and v0.3.0 results below exercised the earlier edit-and-verify contract and do not carry over.

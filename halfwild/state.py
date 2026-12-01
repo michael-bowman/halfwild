@@ -34,6 +34,18 @@ def dependencies(body):
     return deps
 
 
+SCHEMA_VERSION = 5
+
+
+def backup(db, root, version):
+    """Copy the database before a schema migration."""
+    target = root / f"halfwild.sqlite.bak-v{version}-{int(time.time())}"
+    with sqlite3.connect(target) as copy:
+        db.backup(copy)
+    target.chmod(0o600)
+    return target
+
+
 class State:
     def __init__(self, root):
         self.root = Path(root)
@@ -44,6 +56,12 @@ class State:
         self.db.row_factory = sqlite3.Row
         self.db.execute("pragma journal_mode=WAL")
         self.db.execute("pragma synchronous=FULL")
+        version = self.db.execute("pragma user_version").fetchone()[0]
+        populated = self.db.execute(
+            "select 1 from sqlite_master where name='jobs'"
+        ).fetchone()
+        if populated and version < SCHEMA_VERSION:
+            backup(self.db, self.root, version)
         self.db.executescript("""
         CREATE TABLE IF NOT EXISTS jobs(project TEXT, issue INTEGER, phase TEXT, reason TEXT,
           spec TEXT, waits TEXT DEFAULT '[]', run TEXT, checkpoint TEXT DEFAULT '',
@@ -62,6 +80,10 @@ class State:
         CREATE TABLE IF NOT EXISTS consultations(project TEXT,issue INTEGER,level INTEGER,
           question TEXT,advice TEXT,worker TEXT,ladder TEXT, PRIMARY KEY(project,issue,level));
         CREATE TABLE IF NOT EXISTS events(at REAL,run TEXT,event TEXT);
+        CREATE TABLE IF NOT EXISTS agent_sessions(project TEXT,issue INTEGER,role TEXT,
+          route TEXT,session TEXT,PRIMARY KEY(project,issue,role));
+        CREATE TABLE IF NOT EXISTS paused(project TEXT PRIMARY KEY,reason TEXT,at REAL);
+        CREATE TABLE IF NOT EXISTS notified(key TEXT PRIMARY KEY,at REAL);
         """)
 
         # Serialize the additive migration with other controller/worker connections.
@@ -74,10 +96,19 @@ class State:
                     "alter table runs add column role TEXT NOT NULL DEFAULT 'worker'"
                 )
                 self.db.execute("drop index if exists project_slot")
-            if "turns" not in {
-                r["name"] for r in self.db.execute("pragma table_info(jobs)")
-            }:
-                self.db.execute("alter table jobs add column turns INTEGER NOT NULL DEFAULT 0")
+            columns = {r["name"] for r in self.db.execute("pragma table_info(jobs)")}
+            for name, kind in (
+                ("turns", "INTEGER NOT NULL DEFAULT 0"),
+                ("turn_ended", "REAL"),
+                ("seen", "TEXT"),
+                ("closed_at", "REAL"),
+            ):
+                if name not in columns:
+                    self.db.execute(f"alter table jobs add column {name} {kind}")
+            if "round" not in {r["name"] for r in self.db.execute("pragma table_info(consultations)")}:
+                # Each consultation round can span several question/advice exchanges.
+                self.db.execute("alter table consultations add column round INTEGER")
+                self.db.execute("update consultations set round=level where round is null")
             # 0.3 publication phases: HalfWild no longer publishes or merges.
             self.db.execute(
                 """update jobs set phase='held',reason='unfinished 0.3 publication; finish it on the tracker, then requeue'
@@ -86,6 +117,7 @@ class State:
             self.db.execute("update jobs set phase='handed_off' where phase='review'")
             self.db.execute("""create unique index if not exists project_slot on runs(project)
                              where role='worker' and state in ('reserved','accepted','uncertain')""")
+            self.db.execute(f"pragma user_version={SCHEMA_VERSION}")
             self.db.commit()
         except BaseException:
             self.db.rollback()
@@ -164,7 +196,7 @@ class State:
                 ),
             )
             self.db.execute(
-                "update jobs set phase='running',run=?,reason='' where project=? and issue=?",
+                "update jobs set phase='running',run=?,reason='',spec=json_set(spec,'$.woken',json('false')) where project=? and issue=?",
                 (rid, j["project"], j["issue"]),
             )
             self.db.execute(
@@ -197,6 +229,37 @@ class State:
         except BaseException:
             self.db.rollback()
             raise
+
+    def session(self, project, issue, role, route):
+        row = self.db.execute(
+            "select route,session from agent_sessions where project=? and issue=? and role=?",
+            (project, issue, role),
+        ).fetchone()
+        return row["session"] if row and row["route"] == route else None
+
+    def save_session(self, project, issue, role, route, session):
+        self.db.execute(
+            "insert or replace into agent_sessions values(?,?,?,?,?)",
+            (project, issue, role, route, session),
+        )
+
+    def forget_session(self, project, issue, role=None):
+        self.db.execute(
+            "delete from agent_sessions where project=? and issue=? and (? is null or role=?)",
+            (project, issue, role, role),
+        )
+
+    def paused(self):
+        return {r[0]: r[1] for r in self.db.execute("select project,reason from paused")}
+
+    def pause(self, project, reason):
+        self.db.execute("insert or replace into paused values(?,?,?)", (project, reason, time.time()))
+        self.event(None, f"operator paused {project}: {reason[:180]}")
+
+    def resume(self, project):
+        if not self.db.execute("delete from paused where project=?", (project,)).rowcount:
+            raise ValueError("project is not paused")
+        self.event(None, f"operator resumed {project}")
 
     def requeue(self, project, issue, reason):
         """Operator decision: give a held, handed-off or failed item another turn."""
@@ -294,7 +357,7 @@ class State:
                     ).fetchone()
                     if status == "consult":
                         self.db.execute(
-                            "insert into consultations values(?,?,?,?,NULL,?,?)",
+                            "insert into consultations(project,issue,level,question,advice,worker,ladder,round) values(?,?,?,?,NULL,?,?,?)",
                             (
                                 job["project"],
                                 job["issue"],
@@ -302,6 +365,7 @@ class State:
                                 json.dumps(result["question"]),
                                 json.dumps(route),
                                 json.dumps(result["ladder"]),
+                                result.get("round", result["level"]),
                             ),
                         )
                     else:
@@ -318,7 +382,9 @@ class State:
                     """update jobs set phase=case when phase='draining' then ? else ? end,
                     reason=case when phase='draining' then reason || '; original run retained: ' || ? else ? end,
                     waits=?, checkpoint=coalesce(nullif(?, ''),checkpoint),
-                    turns=case when ?='continue' then turns+1 when ? in ('done','held','blocked') then 0 else turns end
+                    turns=case when ?='continue' then turns+1 when ? in ('done','held','blocked') then 0 else turns end,
+                    turn_ended=case when ? in ('done','continue','held','blocked','consult') then ? else turn_ended end,
+                    seen=coalesce(?, seen)
                     where run=?""",
                     (
                         "cancelled-uncertain" if status == "uncertain" else "cancelled",
@@ -329,6 +395,9 @@ class State:
                         result.get("checkpoint", ""),
                         status,
                         status,
+                        status,
+                        time.time(),
+                        result.get("seen"),
                         rid,
                     ),
                 )

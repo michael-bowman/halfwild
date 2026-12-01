@@ -111,10 +111,10 @@ class Assignment(unittest.TestCase):
     def test_prompt_hands_over_the_issue_without_restricting_it(self):
         text = agents.prompt(dict(self.JOB, checkpoint="halfway", closed_dependencies=[3]))
         for expected in ("#7", "team/app", "halfwild/7", "Rotate it in Cloudflare.", "halfway", "#3",
-                         '"status":"done"', "does not inspect, test or publish"):
+                         '--status done', "does not inspect, test or publish"):
             self.assertIn(expected, text)
-        self.assertNotIn("consult", text)
-        self.assertIn('"consult"', agents.prompt(dict(self.JOB, ladder=["expert"])))
+        self.assertNotIn("--consult", text)
+        self.assertIn("--consult", agents.prompt(dict(self.JOB, ladder=["expert"])))
 
     def test_operator_args_are_passed_through(self):
         cfg = {"command": ["codex"], "args": ["--dangerously-bypass-approvals-and-sandbox"]}
@@ -161,9 +161,9 @@ class RunAgent(unittest.TestCase):
             "print(json.dumps({'item':{'type':'agent_message','text':'did it {\\\"status\\\":\\\"done\\\"}'}}))"
         )
         acks = []
-        with patch.object(agents, "invocation", lambda kind, cfg, model, rid, req: cfg["command"]):
+        with patch.object(agents, "invocation", lambda kind, cfg, model, rid, req, **kw: cfg["command"]):
             reply = agents.run_agent("codex", self.fake(script), "m", "rid", self.work, "do it", lambda: acks.append(1), lambda: None)
-        self.assertEqual(reply, {"status": "done"})
+        self.assertEqual(reply["reply"], {"status": "done"})
         self.assertEqual((self.work / "made-by-agent").read_text(), str(self.work))
         self.assertEqual(acks, [1])
         self.assertTrue((self.work.parent / "agent.log").read_text())
@@ -171,9 +171,11 @@ class RunAgent(unittest.TestCase):
 
     def test_agent_timeout_is_reported_as_a_timeout(self):
         script = "import json,time; print(json.dumps({'type':'system'}), flush=True); time.sleep(30)"
-        with patch.object(agents, "invocation", lambda kind, cfg, model, rid, req: cfg["command"]):
-            with self.assertRaisesRegex(RuntimeError, "exceeded the 1s agent timeout"):
-                agents.run_agent("claude", self.fake(script, timeout=1), "m", "rid", self.work, "x", lambda: None, lambda: None)
+        with patch.object(agents, "invocation", lambda kind, cfg, model, rid, req, **kw: cfg["command"]):
+            turn = agents.run_agent("claude", self.fake(script, timeout=1), "m", "rid", self.work, "x", lambda: None, lambda: None)
+        self.assertTrue(turn["timed_out"])
+        self.assertEqual(turn["reply"]["status"], "continue")
+        self.assertIn("deadline", turn["reply"]["checkpoint"])
 
 
 if __name__ == "__main__":

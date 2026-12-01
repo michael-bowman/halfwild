@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -60,7 +61,21 @@ def diagnostic(stderr):
 
 
 def prepare(work, tracker, base, branch):
-    """Clone the project and check out the issue branch, continuing it if it exists."""
+    """The issue's persistent clone: reused as-is, or created on the issue branch.
+
+    A new clone continues the remote issue branch if it exists. A damaged
+    workspace is set aside, never deleted.
+    """
+    work = Path(work)
+    if (work / ".git").is_dir():
+        try:
+            git(work, "rev-parse", "--git-dir")
+            return "reused"
+        except RuntimeError:
+            pass
+    if work.exists():
+        work.rename(work.with_name(f"{work.name}.damaged-{int(time.time())}"))
+    work.parent.mkdir(parents=True, exist_ok=True)
     git(
         None,
         "clone",
@@ -74,7 +89,7 @@ def prepare(work, tracker, base, branch):
         git(work, "checkout", "-q", "-B", branch, "origin/" + branch)
     else:
         git(work, "checkout", "-q", "-b", branch)
-    return git(work, "rev-parse", "HEAD")
+    return "cloned"
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["credential", "get"]:

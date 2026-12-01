@@ -25,6 +25,7 @@ max_turns = 8
 [profiles.patch]
 adapter = "codex"
 model = "gpt-5.6-luna"
+reasoning = "medium"
 auth = "coding-subscription"
 fallbacks = ["second"]
 
