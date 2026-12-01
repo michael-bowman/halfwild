@@ -52,7 +52,7 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.5.3 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.6.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -94,7 +94,7 @@ auth = "consulting-subscription"
 
 An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults; changing it on an idle issue moves the issue to that route with a fresh conversation. A profile may set `reasoning` (`low`, `medium`, `high` or `xhigh`); without it each CLI uses its own default. Each project lists the profiles it permits. An explicitly rejected model or an exhausted subscription can fall back to the next permitted route, and other work continues. When acceptance is uncertain, HalfWild retains the original execution for reconciliation instead of starting a second one. A fallback to a profile declared as billable API authentication requires an additional operator setting.
 
-Consultation is optional. The service example sets `consultants = ["second", "patch"]`. A worker can ask for advice with its question, what it tried and what it observed, and follow up with the same consultant. HalfWild saves the discussion with the issue and returns the advice on the worker's next turn. `max_consultations` (default 3) and `consultation_exchanges` (default 3) bound it per issue. A waiting issue releases its slot.
+Consultation is optional. The service example sets `consultants = ["second", "patch"]`. A worker can ask for advice with its question, what it tried and what it observed, and follow up with the same consultant. HalfWild saves the discussion with the issue and returns the advice on the worker's next turn. `max_consultations` (default 3) and `consultation_exchanges` (default 3) bound it per issue. A waiting issue releases its slot. A consultant profile can replace its agent's `args` or drop variables with `unset_env`, so it can run without the worker's push credentials ([per-profile overrides](docs/adapters.md#per-profile-overrides)).
 
 `halfwild status` shows active work and waits. `halfwild explain service 17` includes the chosen route and every run. See the [recovery guide](docs/recovery.md) for uncertain outcomes and operator commands.
 

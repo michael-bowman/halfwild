@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+- Per-profile overrides: a profile can replace its agent's `args`, add `env` and remove variables with `unset_env`. For example, a consultant can run the same CLI without the worker's push credentials. Invalid values are rejected when the configuration loads.
+
 ## 0.5.3
 
 ### Fixed

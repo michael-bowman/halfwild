@@ -330,6 +330,11 @@ class Engine:
             for alias, entry in table.items():
                 if entry.get("reasoning") is not None and entry["reasoning"] not in agents.REASONING:
                     raise ValueError(f"{kind} {alias}: reasoning must be one of {', '.join(agents.REASONING)}")
+                if kind == "profile":
+                    try:
+                        routes.apply_overrides({}, entry)
+                    except routes.Unavailable as exc:
+                        raise ValueError(f"profile {alias}: {exc}") from None
         notify = conf.get("notify")
         if notify is not None and not (isinstance(notify, list) and notify and all(isinstance(x, str) for x in notify)):
             raise ValueError("notify must be a command as a list of strings")
