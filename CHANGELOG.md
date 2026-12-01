@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1
+
+### Fixed
+- `halfwild requeue`, `wait` and `reroute` now work while the controller is running. They are single database transactions, so SQLite serializes them against a tick; before, they failed with a lock error unless the controller was stopped. Errors are reported in one line instead of a traceback. `resolve` still expects the controller to be stopped. Found while converting a live agent's homemade wake timer into a timed wait.
+
 ## 0.7.0
 
 ### Added

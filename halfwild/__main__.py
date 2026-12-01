@@ -389,20 +389,25 @@ def main():
             ):
                 print(json.dumps(dict(past)))
         return
+    # requeue, wait and reroute are single database transactions, which SQLite
+    # serializes against the controller's tick, so they work while it runs.
     if args.action == "requeue":
-        with (root / "controller.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
             s.requeue(args.project, args.issue, args.reason)
-            if args.fresh:
-                s.forget_session(args.project, args.issue)
+        except ValueError as exc:
+            raise SystemExit(f"halfwild requeue: {exc}") from None
+        if args.fresh:
+            s.forget_session(args.project, args.issue)
+        print(f"{args.project}#{args.issue} requeued.")
         return
     if args.action == "wait":
         from .state import iso, parse_wait
 
-        until = parse_wait(args.until)
-        with (root / "controller.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            until = parse_wait(args.until)
             s.wait(args.project, args.issue, until, args.reason)
+        except ValueError as exc:
+            raise SystemExit(f"halfwild wait: {exc}") from None
         print(f"{args.project}#{args.issue} waits until {iso(until)}.")
         return
     if args.action in ("pause", "resume"):
@@ -413,9 +418,11 @@ def main():
         print(f"{args.project} {args.action}d.")
         return
     if args.action == "reroute":
-        with (root / "controller.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
             s.release_pin(args.project, args.issue, args.reason)
+        except ValueError as exc:
+            raise SystemExit(f"halfwild reroute: {exc}") from None
+        print(f"{args.project}#{args.issue} will choose its route again.")
         return
     if args.action == "resolve":
         r = s.db.execute("select * from runs where id=?", (args.run,)).fetchone()
