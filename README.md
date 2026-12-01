@@ -33,6 +33,7 @@ Each issue gets its own persistent clone on branch `halfwild/N`, and each turn r
 |---|---|
 | `halfwild report --status done` | Waits for the tracker. The issue is complete when it is closed. |
 | `--status continue --checkpoint "..."` | Queues another turn with the checkpoint, up to `max_turns` in a row. |
+| `--status continue --not-before 2026-12-04T00:35Z --reason "..."` | A timed wait for real time to pass (a billing window, propagation, a scheduled event). Releases the slot without notifying anyone and resumes the issue on its own at that time (ISO-8601 UTC or `+48h`, at most 30 days ahead). |
 | `--status blocked --reason "..."` | Holds the issue until someone comments on it or runs `halfwild requeue`. |
 | `--depends-on 17` | Waits until issue #17 is closed, then resumes. |
 | `--consult "..." --tried "..." --observed "..."` | Asks the project's consultant route, then resumes with the advice. |
@@ -52,7 +53,7 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.6.2 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.7.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"

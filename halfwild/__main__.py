@@ -239,6 +239,15 @@ def report(args):
             value["checkpoint"] = checkpoint
         if args.reason:
             value["reason"] = args.reason
+        if args.not_before:
+            if value.setdefault("status", "continue") != "continue":
+                raise SystemExit("--not-before goes with --status continue (a timed wait)")
+            from .state import iso, parse_wait
+
+            try:
+                value["not_before"] = iso(parse_wait(args.not_before))
+            except ValueError as exc:
+                raise SystemExit(f"--not-before: {exc}") from None
     if not any(k in value for k in ("status", "depends_on", "consult", "advice")):
         raise SystemExit("give --status, --depends-on, --consult or --advice")
     target = Path(run_dir) / "status.json"
@@ -285,6 +294,13 @@ def main():
     a.add_argument("issue", type=int)
     a.add_argument("--reason", required=True)
     a.add_argument("--fresh", action="store_true", help="start a new agent conversation")
+    a = sub.add_parser(
+        "wait", help="park an idle issue until a time; new issue activity still wakes it early"
+    )
+    a.add_argument("project")
+    a.add_argument("issue", type=int)
+    a.add_argument("--until", required=True, help="ISO-8601 UTC time or +N[mhd]")
+    a.add_argument("--reason", required=True)
     for name in ("pause", "resume"):
         a = sub.add_parser(name, help=f"{name} admission of new turns for a project")
         a.add_argument("project")
@@ -301,6 +317,11 @@ def main():
     a.add_argument("--observed")
     a.add_argument("--follow-up", action="store_true")
     a.add_argument("--advice", help="(consultants) advice for the worker")
+    a.add_argument(
+        "--not-before",
+        help="with --status continue: resume no earlier than this time (ISO-8601 UTC, or +N[mhd]); "
+        "for waits on real time instead of --status blocked",
+    )
     a.add_argument("--json", help="the whole status as a JSON object")
     a = sub.add_parser("resolve")
     a.add_argument("run")
@@ -326,6 +347,7 @@ def main():
     s = State(root)
     if args.action in ("status", "explain"):
         q = """select j.project,j.issue,j.phase,j.reason,j.run,j.checkpoint,
+               case when j.not_before is not null then strftime('%Y-%m-%dT%H:%M:%SZ', j.not_before, 'unixepoch') end as not_before,
                r.agent,r.model,r.role,json_extract(a.route,'$.route') as route,
                json_extract(a.route,'$.primary') as requested_route,json_extract(a.route,'$.auth') as authentication_profile,
                r.state as execution_state,r.pid as original_worker_pid,
@@ -373,6 +395,15 @@ def main():
             s.requeue(args.project, args.issue, args.reason)
             if args.fresh:
                 s.forget_session(args.project, args.issue)
+        return
+    if args.action == "wait":
+        from .state import iso, parse_wait
+
+        until = parse_wait(args.until)
+        with (root / "controller.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            s.wait(args.project, args.issue, until, args.reason)
+        print(f"{args.project}#{args.issue} waits until {iso(until)}.")
         return
     if args.action in ("pause", "resume"):
         if args.action == "pause":

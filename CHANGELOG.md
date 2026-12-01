@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+- Timed waits. `halfwild report --status continue --not-before TIME --reason "..."` (ISO-8601 UTC or `+48h`, up to 30 days ahead; JSON fallback key `not_before`) parks an issue in `waiting` until that time without holding it or notifying anyone, then resumes it on its own with its checkpoint and conversation. New issue activity still wakes it early, the hold label still wins, and `requeue` ends it immediately. Agents previously had to report `blocked` (which notifies people) and arrange their own wake-up for waits on billing windows, propagation or scheduled events. The assignment now tells agents to use it.
+- `halfwild wait PROJECT ISSUE --until TIME --reason "..."` lets an operator set the same timed wait on an idle issue.
+- `status` and `explain` show `not_before` for timed waits.
+
+### Changed
+- Database schema 6 adds `jobs.not_before`; the database is backed up before the migration, as before.
+
 ## 0.6.2
 
 ### Documentation
