@@ -180,3 +180,37 @@ class RunAgent(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClaudeUsageLimits(unittest.TestCase):
+    """Claude Code's subscription-limit wording moves the route to its fallback."""
+
+    def rejected(self, text):
+        lines = [
+            json.dumps({"type": "system", "subtype": "init", "session_id": "s"}),
+            json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": text}),
+        ]
+        with self.assertRaises(Rejected) as caught:
+            agents.route_error(lines)
+        return caught.exception
+
+    def test_legacy_limit_message_with_reset_time(self):
+        import time
+        exc = self.rejected(f"Claude AI usage limit reached|{int(time.time()) + 3600}")
+        self.assertTrue(exc.account_limit)
+        self.assertGreater(exc.delay, 3000)
+
+    def test_current_limit_messages(self):
+        for text in (
+            "You've hit your limit · resets 3pm (UTC)",
+            "You’ve hit your session limit · resets 4pm",
+            "You've hit your weekly limit · resets Dec 5",
+        ):
+            with self.subTest(text=text):
+                exc = self.rejected(text)
+                self.assertTrue(exc.account_limit)
+                self.assertEqual(str(exc), "provider usage limit")
+
+    def test_unrelated_error_is_not_a_limit(self):
+        lines = [json.dumps({"type": "result", "is_error": True, "result": "Context window limit exceeded"})]
+        agents.route_error(lines)

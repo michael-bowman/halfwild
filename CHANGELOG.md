@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1
+
+### Fixed
+- Claude Code's subscription-limit messages ("Claude AI usage limit reached|…", "You've hit your session limit · resets …") are now recognised as a usage limit, so the route waits or moves to its fallback instead of treating the turn as an unexplained failure. Found while moving a live deployment from Codex to Claude.
+
 ## 0.6.0
 
 ### Added
