@@ -529,10 +529,24 @@ class Engine:
                         allowed.add((name, n))
                 for j in self.state.db.execute(
                     """select issue,phase,reason from jobs where project=?
-                       and phase in ('queued','waiting','running','handed_off','held')""",
+                       and phase in ('queued','waiting','running','handed_off','held','cancelled')""",
                     (name,),
                 ).fetchall():
                     if j["issue"] in seen or j["reason"] == "closed or selection label removed":
+                        continue
+                    if j["phase"] == "cancelled":
+                        # Usually the agent closed its own issue during the turn.
+                        try:
+                            done = tracker.closed(j["issue"])
+                        except Failure:
+                            continue
+                        self.state.db.execute(
+                            """update jobs set phase=case when ? then 'done' else phase end,
+                               reason=case when ? then 'closed on the tracker' else 'closed or selection label removed' end,
+                               closed_at=case when ? then ? else closed_at end
+                               where project=? and issue=? and phase='cancelled'""",
+                            (done, done, done, time.time(), name, j["issue"]),
+                        )
                         continue
                     if j["phase"] == "running":
                         phase, why = "draining", "closed or selection label removed"

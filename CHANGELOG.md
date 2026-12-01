@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+### Fixed
+- An issue the agent closes during its own turn now ends as `done` instead of `cancelled`. Found on the first live run.
+
 ## 0.5.0
 
 Everything needed to run HalfWild as a daily driver.

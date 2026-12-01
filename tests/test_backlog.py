@@ -108,7 +108,7 @@ class Backlog(unittest.TestCase):
         self.e.discover()
         self.assertEqual(
             dict(self.db.execute("select phase,count(*) from jobs group by phase")),
-            {"done": 43, "cancelled": 1},
+            {"done": 44},  # the deselected issue was closed too
         )
 
     def profiles(self):

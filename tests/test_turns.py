@@ -264,6 +264,27 @@ class EngineTests(unittest.TestCase):
         self.e.clean_workspaces()
         self.assertFalse(work.exists())
 
+    def test_issue_closed_by_the_agent_during_its_turn_is_done(self):
+        rid = self.e.state.reserve(2, self.e.discover())
+        self.issues.clear()
+        self.tracker.closed.return_value = True
+        self.e.discover()
+        self.assertEqual(self.job()["phase"], "draining")
+        finish_reply(self.e.state, rid, {"spec": self.spec(), "project": {}}, {"status": "done"})
+        self.assertEqual(self.job()["phase"], "cancelled")
+        self.e.discover()
+        self.assertEqual(tuple(self.job()[k] for k in ("phase", "reason")), ("done", "closed on the tracker"))
+
+    def test_label_removed_while_running_stays_cancelled_and_is_checked_once(self):
+        rid = self.e.state.reserve(2, self.e.discover())
+        self.issues.clear()
+        self.e.discover()
+        finish_reply(self.e.state, rid, {"spec": self.spec(), "project": {}}, {"status": "continue"})
+        self.e.discover()
+        self.e.discover()
+        self.assertEqual(self.job()["phase"], "cancelled")
+        self.assertEqual(self.tracker.closed.call_count, 1)
+
     def test_new_settings_are_validated(self):
         for bad in ({"max_consultations": 0}, {"workspace_retention_days": -1}, {"share_token": "yes"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
