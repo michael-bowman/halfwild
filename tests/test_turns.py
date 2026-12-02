@@ -292,6 +292,27 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reasoning must be one of"):
             Engine({"profiles": {"x": {"reasoning": "max"}}}, self.root / "other2")
 
+    def test_instructions_setting_is_validated_without_reading_the_file(self):
+        for bad in ("", "repo:", "repo:/abs/x.md", "repo:../x.md", "repo:docs/../../x.md"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Engine({"projects": {"p": dict(repo="o/x", instructions=bad)}}, self.root / "bad")
+        for good in ("/does/not/exist.md", "repo:docs/DIRECTION.md", "repo:AGENTS.md"):
+            with self.subTest(good=good):
+                Engine({"projects": {"p": dict(repo="o/x", instructions=good)}}, self.root / "good").state.db.close()
+
+    def test_priority_accepts_both_label_forms_and_lowest_number_wins(self):
+        from halfwild.engine import priority
+
+        self.assertEqual(priority([]), 3)
+        self.assertEqual(priority(["priority:1"]), 1)
+        self.assertEqual(priority(["priority::1"]), 1)
+        self.assertEqual(priority(["priority::4", "priority:2"]), 2)
+        self.assertEqual(priority(["priority:4", "priority::2"]), 2)
+        self.assertEqual(priority(["priority::high", "priority:", "priority:::1", "other::1"]), 3)
+        self.issues[0]["labels"] = ["priority::0"]
+        self.e.discover()
+        self.assertEqual(self.spec()["priority"], 0)
+
 
 class WorkspaceTests(unittest.TestCase):
     def test_existing_clone_is_reused_and_damaged_one_set_aside(self):

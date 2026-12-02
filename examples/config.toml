@@ -12,7 +12,8 @@ label = "halfwild"
 agent = "codex"
 max_turns = 5 # consecutive "continue" turns before the issue is held
 # hold_label = "halfwild:blocked"
-# instructions = "docs/agents.md" # mentioned in every assignment
+# instructions = "repo:docs/agents.md" # mentioned in every assignment; repo: is relative to the checkout,
+#                                     # or give an absolute path on this host. HalfWild never reads it.
 # workspace_retention_days = 7
 
 # notify = ["/path/to/examples/notify-telegram.sh"]

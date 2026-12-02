@@ -53,7 +53,7 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.7.1 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.8.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -74,7 +74,9 @@ install -Dm600 examples/backlog.toml ~/.config/halfwild/config.toml
 
 Set the repository names, tokens and model names for your accounts. HalfWild's own token only needs to read issues and clone; give it as an environment variable (`token_env`) or a command such as a secret-manager lookup (`token_command`). Either way it is removed from the agents' environment. Agents run in your environment as you, so give each one the permissions and credentials its work needs through its own configuration or the `args` setting. Run `halfwild doctor` to check connections and CLIs, then `halfwild serve`. `halfwild status --table` summarizes every tracked issue, and `halfwild pause PROJECT` stops new turns for a project. Set `notify` to a command (such as the [Telegram example](examples/notify-telegram.sh)) or `notify_url` to a webhook to hear about held issues, uncertain runs and login holds. A [systemd user unit](examples/halfwild.service) is included.
 
-Label an issue `halfwild`. A lower numeric priority such as `priority:1` runs first. Use `Depends on: #17` to wait for another issue in the same repository, `reasoning:high` to change the reasoning level for one issue and `halfwild:blocked` to hold it.
+A project's `instructions` setting adds one line to every assignment pointing the agent at the project's own rules. `instructions = "/srv/team/agents.md"` names a file on the host as-is. `instructions = "repo:docs/DIRECTION.md"` names a file relative to the root of the issue's repository checkout, so the rules can live and change with the code; the assignment then reads "Before starting, read the project instructions in your repository checkout: docs/DIRECTION.md". A `repo:` path must be relative, without a leading `/` or `..` segments. HalfWild only mentions the file; it never reads, fetches or checks it.
+
+Label an issue `halfwild`. A lower numeric priority such as `priority:1` (or the GitLab scoped form `priority::1`) runs first; with several priority labels the lowest number wins. Use `Depends on: #17` to wait for another issue in the same repository, `reasoning:high` to change the reasoning level for one issue and `halfwild:blocked` to hold it.
 
 ## Routes and advice
 
