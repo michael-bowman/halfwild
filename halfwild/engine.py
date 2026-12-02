@@ -286,6 +286,22 @@ def finish_reply(s, rid, data, reply):
         fin("held", {"reason": f"agent reported unknown status {str(status)[:40]!r}"})
 
 
+def priority(labels, default=3):
+    """Issue priority from `priority:N` or GitLab scoped `priority::N` labels.
+
+    Lower numbers run first. When several priority labels are present, in
+    either form, the most urgent (lowest number) wins."""
+    found = []
+    for label in labels:
+        for prefix in ("priority::", "priority:"):
+            if label.startswith(prefix):
+                value = label[len(prefix):]
+                if value.isdigit():
+                    found.append(int(value))
+                break
+    return min(found, default=default)
+
+
 class Engine:
     def __init__(self, conf, root):
         self.state = State(root)
@@ -330,6 +346,11 @@ class Engine:
             for option in ("hold_label", "instructions", "token_env"):
                 if option in p and not (isinstance(p[option], str) and p[option]):
                     raise ValueError(option + " must be a non-empty string")
+            if "instructions" in p:
+                try:
+                    agents.repo_instructions(p["instructions"])
+                except ValueError as exc:
+                    raise ValueError(f"project {name}: {exc}") from None
             if type(p.get("share_token", False)) is not bool:
                 raise ValueError("share_token must be true or false")
             for option in ("enabled_profiles", "consultants"):
@@ -448,14 +469,7 @@ class Engine:
                         agent="",
                         model="",
                         woken=woken,
-                        priority=min(
-                            (
-                                int(x[9:])
-                                for x in labels
-                                if x.startswith("priority:") and x[9:].isdigit()
-                            ),
-                            default=3,
-                        ),
+                        priority=priority(labels),
                     )
                     row = self.state.db.execute(
                         "select waits from jobs where project=? and issue=?", (name, n)

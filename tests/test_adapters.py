@@ -116,6 +116,26 @@ class Assignment(unittest.TestCase):
         self.assertNotIn("--consult", text)
         self.assertIn("--consult", agents.prompt(dict(self.JOB, ladder=["expert"])))
 
+    def test_absolute_instructions_path_is_named_as_is(self):
+        text = agents.prompt(dict(self.JOB, instructions="/srv/team/agents.md"))
+        self.assertIn("Before starting, read the project instructions: /srv/team/agents.md", text)
+
+    def test_repo_instructions_point_into_the_checkout(self):
+        text = agents.prompt(dict(self.JOB, instructions="repo:docs/DIRECTION.md"))
+        self.assertIn(
+            "Before starting, read the project instructions in your repository checkout: docs/DIRECTION.md", text
+        )
+        self.assertNotIn("repo:", text)
+        self.assertNotIn("project instructions", agents.prompt(self.JOB))
+
+    def test_repo_instructions_must_be_a_plain_relative_path(self):
+        self.assertIsNone(agents.repo_instructions("/abs/agents.md"))
+        self.assertEqual(agents.repo_instructions("repo:./AGENTS.md"), "./AGENTS.md")
+        for bad in ("repo:", "repo:  ", "repo:/etc/passwd", "repo:../other/x.md", "repo:docs/../../x.md",
+                    "repo:docs/..", "repo:docs\\..\\..\\x.md"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                agents.repo_instructions(bad)
+
     def test_operator_args_are_passed_through(self):
         cfg = {"command": ["codex"], "args": ["--dangerously-bypass-approvals-and-sandbox"]}
         argv = agents.invocation("codex", cfg, "m", "rid", "r")

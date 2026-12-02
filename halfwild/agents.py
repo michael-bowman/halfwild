@@ -63,6 +63,33 @@ def parse_reply(text):
     return found
 
 
+REPO_PREFIX = "repo:"
+
+
+def repo_instructions(value):
+    """The repository-relative path of a `repo:` instructions setting, else None.
+
+    Raises ValueError for a `repo:` value that is not a plain relative path.
+    HalfWild never reads the file; the agent does, inside its own checkout."""
+    if not value.startswith(REPO_PREFIX):
+        return None
+    path = value[len(REPO_PREFIX):]
+    if not path.strip():
+        raise ValueError("instructions: repo: needs a path relative to the repository root")
+    if path.startswith("/"):
+        raise ValueError("instructions: repo: path must be relative to the repository root, not absolute")
+    if ".." in path.replace("\\", "/").split("/"):
+        raise ValueError("instructions: repo: path must not contain '..' segments")
+    return path
+
+
+def instructions_line(value):
+    path = repo_instructions(value)
+    if path is None:
+        return f"Before starting, read the project instructions: {value}"
+    return f"Before starting, read the project instructions in your repository checkout: {path}"
+
+
 def prompt(job):
     """Assignment text. The issue is the work; HalfWild adds only logistics."""
     report = job.get("report", "halfwild report")
@@ -78,7 +105,7 @@ def prompt(job):
         "closed on the tracker.",
     ]
     if job.get("instructions"):
-        lines += ["", f"Before starting, read the project instructions: {job['instructions']}"]
+        lines += ["", instructions_line(job["instructions"])]
     if job.get("woken"):
         lines += ["", "You were woken because the issue has new comments or edits since your last turn. Read them first."]
     if job.get("deadline"):

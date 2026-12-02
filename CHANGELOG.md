@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+- Repository-relative project instructions. `instructions = "repo:docs/DIRECTION.md"` tells the agent to read that file relative to the root of its own repository checkout ("Before starting, read the project instructions in your repository checkout: docs/DIRECTION.md"), so a project's rules can be versioned with its code instead of living on the dispatcher host. HalfWild only mentions the path and never reads, fetches or checks the file. The path must be relative, without a leading `/` or `..` segments; anything else is rejected when the configuration loads. Absolute paths work as before.
+- Priority labels in GitLab's scoped form, `priority::N`, mean the same as `priority:N`. If an issue carries several priority labels in either form, the lowest number (the most urgent) counts.
+
 ## 0.7.1
 
 ### Fixed
