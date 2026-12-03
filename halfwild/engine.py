@@ -4,6 +4,7 @@ import json
 import shlex
 import shutil
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -24,6 +25,68 @@ REMOVED_SETTINGS = (
     "min_approvals",
     "required_checks",
 )
+
+
+def tmp_root(root):
+    return Path(root) / "tmp"
+
+
+def issue_tmp(root, project, issue):
+    """An issue's own temporary directory: <root>/tmp/<project>/<issue>."""
+    name = str(project)
+    if name in ("", ".", "..") or "/" in name or "\0" in name:
+        raise ValueError(f"project name {name!r} cannot be used as a directory name")
+    return tmp_root(root) / name / str(int(issue))
+
+
+def plain_dir(path):
+    """True for a real directory, False if absent; never follows a symlink."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(mode):
+        raise RuntimeError(f"{path} is not a plain directory")
+    return True
+
+
+def ensure_issue_tmp(root, project, issue):
+    """Create the issue's temporary directory (mode 0700) and return it.
+
+    It is kept between turns, so a resumed conversation still finds its files."""
+    path = issue_tmp(root, project, issue)
+    for d in (path.parent.parent, path.parent, path):
+        if not plain_dir(d):
+            try:
+                d.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            plain_dir(d)
+        os.chmod(d, 0o700)
+    return path
+
+
+def remove_issue_tmp(root, project, issue):
+    """Delete an issue's temporary directory; True if it was removed.
+
+    Only a path inside the tmp root is touched. A symlink is removed, never followed."""
+    base = tmp_root(root)
+    path = issue_tmp(root, project, issue)
+    try:
+        if not plain_dir(base) or not plain_dir(path.parent):
+            return False
+    except RuntimeError:
+        return False
+    if path.is_symlink():
+        path.unlink()
+        return True
+    if not path.exists():
+        return False
+    if base.resolve() not in path.resolve().parents:
+        return False
+    # rmtree removes links inside the tree without following them.
+    shutil.rmtree(path, ignore_errors=True)
+    return not os.path.lexists(path)
 
 
 def atomic(path, obj):
@@ -107,6 +170,7 @@ def worker(root, rid):
             route = spec.get("routing", {}).get("key") or f"legacy:{spec['agent']}:{spec['model']}"
             role = session_role(spec)
             project, issue = data["project_name"], spec["number"]
+            scratch = str(ensure_issue_tmp(s.root, project, issue))
             session = None if data.get("fresh") else s.session(project, issue, role, route)
 
             def ack():
@@ -132,6 +196,9 @@ def worker(root, rid):
                     "HALFWILD_ROOT": str(s.root),
                     "HALFWILD_PROJECT": project,
                     "HALFWILD_ISSUE": str(issue),
+                    "TMPDIR": scratch,
+                    "TMP": scratch,
+                    "TEMP": scratch,
                 },
             )
             if turn.get("session"):
@@ -837,11 +904,26 @@ class Engine:
             return False
 
     def clean_workspaces(self):
-        """Remove a finished issue's clone after the project's retention period."""
+        """Remove a finished issue's temporary directory at once and its clone after the
+        project's retention period. Nothing is removed while a run for the issue is live."""
         now = time.time()
         for j in self.state.db.execute(
             "select project,issue,closed_at from jobs where phase='done' and closed_at is not null"
         ).fetchall():
+            if self.state.db.execute(
+                """select 1 from runs where project=? and issue=?
+                   and state in ('reserved','accepted','uncertain')""",
+                (j["project"], j["issue"]),
+            ).fetchone():
+                continue
+            try:
+                if remove_issue_tmp(self.root, j["project"], j["issue"]):
+                    self.state.event(None, f"{j['project']}#{j['issue']} temporary directory removed")
+            except (OSError, ValueError) as exc:
+                key, message = f"tmp:{j['project']}#{j['issue']}", f"temporary directory kept: {type(exc).__name__}"
+                if self.discovery_errors.get(key) != message:
+                    self.state.event(None, f"{j['project']}#{j['issue']} {message}")
+                    self.discovery_errors[key] = message
             p = self.conf.get("projects", {}).get(j["project"], {})
             if now - j["closed_at"] < p.get("workspace_retention_days", 7) * 86400:
                 continue

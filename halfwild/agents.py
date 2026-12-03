@@ -103,6 +103,9 @@ def prompt(job):
         "reviews, comments and closing the issue. HalfWild only schedules work: it does not "
         "inspect, test or publish anything you do. The issue counts as finished when it is "
         "closed on the tracker.",
+        "",
+        "Put temporary files in $TMPDIR, this issue's own temporary directory (kept between "
+        "your turns, removed when the issue is closed), never in hard-coded /tmp paths.",
     ]
     if job.get("instructions"):
         lines += ["", instructions_line(job["instructions"])]

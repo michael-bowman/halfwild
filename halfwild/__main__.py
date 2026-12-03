@@ -12,7 +12,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from .engine import Engine, birth, worker
+from .engine import Engine, birth, tmp_root, worker
 from .state import State
 from .tracker import Tracker
 
@@ -156,7 +156,7 @@ def table(rows):
     return "\n".join([render([h for h, _ in columns])] + [render(c) for c in cells])
 
 
-def doctor(cfg):
+def doctor(cfg, state=None):
     """Check git, tracker access and that every configured agent CLI starts."""
     failures = 0
 
@@ -175,8 +175,40 @@ def doctor(cfg):
         except Exception as exc:
             report(False, "project " + name, str(exc)[:160] or type(exc).__name__)
     check_agents(cfg, report)
+    if state is not None:
+        check_tmp(cfg, state)
     print(f"{failures} problem(s) found." if failures else "All checks passed.")
     return 1 if failures else 0
+
+
+def check_tmp(cfg, state):
+    """Report the size of the per-issue temporary directories and any orphans:
+    issues no longer tracked, or done but not yet cleaned up. Informational only."""
+    base = tmp_root(state.root)
+    if not base.is_dir() or base.is_symlink():
+        print("ok    tmp " + str(base) + ": none yet")
+        return
+    live = {
+        (r["project"], str(r["issue"]))
+        for r in state.db.execute("select project,issue from jobs where phase!='done'")
+    }
+    size, dirs, orphans = 0, 0, []
+    for project in sorted(base.iterdir()):
+        for d in sorted(project.iterdir()) if project.is_dir() and not project.is_symlink() else [project]:
+            dirs += 1
+            if (project.name, d.name) not in live or project.name not in cfg.get("projects", {}):
+                orphans.append(f"{project.name}#{d.name}")
+            for top, subdirs, files in os.walk(d):
+                for f in files + subdirs:
+                    try:
+                        size += os.lstat(os.path.join(top, f)).st_blocks * 512
+                    except OSError:
+                        pass
+    line = f"{base}: {size / 2**20:.0f} MiB in {dirs} issue dir(s)"
+    if orphans:
+        print(f"note  tmp {line}; {len(orphans)} orphaned: {', '.join(orphans[:10])}")
+    else:
+        print(f"ok    tmp {line}")
 
 
 def check_agents(cfg, report):
@@ -480,7 +512,7 @@ def main():
         print("Released", count, "route hold(s).")
         return
     if args.action == "doctor":
-        return doctor(cfg)
+        return doctor(cfg, s)
     serve(cfg, root, args.action == "tick", args.config)
 
 
