@@ -175,7 +175,7 @@ def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted
         reasons.append(
             f"{name}: {held['reason']}"
             + (
-                f" until {int(held['until'])} UTC epoch"
+                " until " + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(held["until"]))
                 if held["until"]
                 else "; correct route or release hold"
             )

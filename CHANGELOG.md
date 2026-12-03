@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.1
+
+### Fixed
+- A provider usage limit no longer uses up an issue's turns. Claude Code reports a Claude subscription limit as a structured error (`"api_error": "usage_limit_reached"` with `rate_limit_info.resetsAt`, also sent in a `rate_limit_event`) and wording such as "You've hit your 5-hour limit · resets 6:20pm (UTC)". HalfWild read neither, so the CLI's exit was treated as an ordinary failed turn and queued again at once, until `max_turns` held the issue. It now recognises the structured error and any "hit your … limit" wording, ends the run as `rejected` without counting a turn, holds the login until `resetsAt` (or a reset time stated in UTC, else five minutes), and moves issues that have not started to the route's fallback. An issue whose conversation is already on the held route waits for the reset and then resumes. Found when five issues on one deployment were held within minutes of each other.
+- `explain` and `status` show a held route's reset time as ISO-8601 UTC instead of a Unix epoch.
+
+### Documentation
+- The README opens with what HalfWild keeps track of, says how usage limits interact with fallbacks and pinned routes, and gives `pause` its required `--reason`. The recovery guide describes the usage-limit handling.
+
 ## 0.8.0
 
 ### Added

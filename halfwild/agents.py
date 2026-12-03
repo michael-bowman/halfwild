@@ -345,6 +345,7 @@ def route_error(lines):
     ):
         terminal.append(envelope["error"])
     useful = False
+    resets_at = None
     for line in lines:
         try:
             event = json.loads(line)
@@ -353,6 +354,21 @@ def route_error(lines):
         if not isinstance(event, dict):
             continue
         kind = event.get("type")
+        # Claude Code also reports a rejected request in structured fields:
+        # "api_error": "usage_limit_reached" with rate_limit_info.resetsAt, on
+        # the assistant and result events and in a preceding rate_limit_event.
+        if isinstance(event.get("api_error"), str):
+            terminal.append(event["api_error"])
+        params = event.get("api_error_params")
+        info = event.get("rate_limit_info") if kind == "rate_limit_event" else (
+            params.get("rate_limit_info") if isinstance(params, dict) else None
+        )
+        if (
+            isinstance(info, dict)
+            and info.get("status") == "rejected"
+            and isinstance(info.get("resetsAt"), (int, float))
+        ):
+            resets_at = info["resetsAt"]
         if (
             kind in ("text", "content_block_delta")
             or (event.get("item") or {}).get("type") == "agent_message"
@@ -432,9 +448,9 @@ def route_error(lines):
     if "agent harness runtime" in message and "is unavailable" in message:
         raise Rejected("adapter runtime unavailable")
     # Claude Code reports subscription limits as "Claude AI usage limit
-    # reached|EPOCH" or "You've hit your (session|weekly) limit · resets ...".
+    # reached|EPOCH" or "You've hit your (session|weekly|5-hour) limit · resets ...".
     claude_limit = "usage limit reached" in message or re.search(
-        r"hit your (?:session |weekly |usage |opus |sonnet )?limit", message
+        r"hit your (?:[\w-]+ )?limit", message
     )
     if claude_limit or any(
         x in message
@@ -447,10 +463,12 @@ def route_error(lines):
     ):
         reset = re.search(r"(?:retry.after|retry in)[^0-9]{0,8}(\d+)", message)
         absolute = re.search(r"(?:resets_at[^0-9]{0,8}|limit reached\|)(\d{10})", message)
-        if absolute:
-            import time
-
-            delay = max(1, int(absolute[1]) - time.time())
+        if resets_at is None and absolute:
+            resets_at = int(absolute[1])
+        if resets_at is None:
+            resets_at = utc_clock_reset(message)
+        if resets_at is not None:
+            delay = max(1, resets_at - time.time())
         else:
             delay = max(1, int(reset[1])) if reset else 300
         raise Rejected(
@@ -458,6 +476,24 @@ def route_error(lines):
             delay,
             account_limit=bool(claude_limit) or "usage_limit" in message or "usage limit" in message,
         )
+
+
+def utc_clock_reset(message, now=None):
+    """Epoch of "resets 6:20pm (utc)" in a lower-cased message, or None.
+
+    Only a time stated in UTC is trusted; the next such time after now is used.
+    """
+    match = re.search(r"resets (\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(utc\)", message)
+    if not match:
+        return None
+    hour = int(match[1]) % 12 + (12 if match[3] == "pm" else 0)
+    minute = int(match[2] or 0)
+    if hour > 23 or minute > 59:
+        return None
+    now = time.time() if now is None else now
+    day = now - now % 86400
+    at = day + hour * 3600 + minute * 60
+    return at if at > now else at + 86400
 
 
 def observed_models(kind, lines):

@@ -4,7 +4,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-HalfWild dispatches a backlog of issues across GitHub and GitLab to coding agents. Give each project a coding agent and the issues to work. The Linux dispatcher selects issues, respects their dependencies, hands each one to an agent and watches the tracker until the issue is closed. State lives in embedded SQLite. There is no database server to install.
+HalfWild consumes issues from GitLab or GitHub and dispatches them to coding agents while keeping track of each issue's turns, dependencies, holds and timed waits, which agent, model and login it runs on, and when each login's usage limit resets. It resumes each issue in its own clone and conversation, moves new work to a fallback route when a model is rejected or a subscription runs out, and keeps all of this in SQLite so a restart never loses or repeats a turn.
 
 For example, Claude Code can work on a GitHub client while Codex CLI works on a GitLab service. HalfWild is the traffic coordinator: it decides what runs where and when. The agent does the work, with whatever tools and access its operator gave it, and closes the issue when it is done. Independent issues proceed while another waits on a dependency, a person or a usage limit.
 
@@ -53,7 +53,7 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.8.0 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.8.1 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -66,13 +66,13 @@ The demo starts a worker, kills the dispatcher after the worker accepts the job 
 
 ## Connect projects
 
-Install the agent CLIs you intend to use and sign them in. [The adapter guide](docs/adapters.md) covers each CLI, login profiles and permissions. Start a single repository with [examples/config.toml](examples/config.toml) or copy the complete [two-project configuration](examples/backlog.toml):
+Install and sign in to the agent CLIs you intend to use; [the adapter guide](docs/adapters.md) covers each CLI, login profiles and permissions. Start a single repository with [examples/config.toml](examples/config.toml) or copy the complete [two-project configuration](examples/backlog.toml):
 
 ```sh
 install -Dm600 examples/backlog.toml ~/.config/halfwild/config.toml
 ```
 
-Set the repository names, tokens and model names for your accounts. HalfWild's own token only needs to read issues and clone; give it as an environment variable (`token_env`) or a command such as a secret-manager lookup (`token_command`). Either way it is removed from the agents' environment. Agents run in your environment as you, so give each one the permissions and credentials its work needs through its own configuration or the `args` setting. Run `halfwild doctor` to check connections and CLIs, then `halfwild serve`. `halfwild status --table` summarizes every tracked issue, and `halfwild pause PROJECT` stops new turns for a project. Set `notify` to a command (such as the [Telegram example](examples/notify-telegram.sh)) or `notify_url` to a webhook to hear about held issues, uncertain runs and login holds. A [systemd user unit](examples/halfwild.service) is included.
+HalfWild's own token only needs to read issues and clone; give it as an environment variable (`token_env`) or a command such as a secret-manager lookup (`token_command`). Either way it is removed from the agents' environment. Agents run in your environment as you, so give each one the permissions and credentials its work needs through its own configuration or the `args` setting. Run `halfwild doctor` to check connections and CLIs, then `halfwild serve`. `halfwild status --table` summarizes every tracked issue, and `halfwild pause PROJECT --reason "..."` stops new turns for a project until `halfwild resume PROJECT`. Set `notify` to a command (such as the [Telegram example](examples/notify-telegram.sh)) or `notify_url` to a webhook to hear about held issues, uncertain runs and login holds. A [systemd user unit](examples/halfwild.service) is included.
 
 A project's `instructions` setting adds one line to every assignment pointing the agent at the project's own rules. `instructions = "/srv/team/agents.md"` names a file on the host as-is. `instructions = "repo:docs/DIRECTION.md"` names a file relative to the root of the issue's repository checkout, so the rules can live and change with the code; the assignment then reads "Before starting, read the project instructions in your repository checkout: docs/DIRECTION.md". A `repo:` path must be relative, without a leading `/` or `..` segments. HalfWild only mentions the file; it never reads, fetches or checks it.
 
@@ -95,7 +95,7 @@ model = "claude-haiku-5-5"
 auth = "consulting-subscription"
 ```
 
-An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults; changing it on an idle issue moves the issue to that route with a fresh conversation. A profile may set `reasoning` (`low`, `medium`, `high` or `xhigh`); without it each CLI uses its own default. Each project lists the profiles it permits. An explicitly rejected model or an exhausted subscription can fall back to the next permitted route, and other work continues. When acceptance is uncertain, HalfWild retains the original execution for reconciliation instead of starting a second one. A fallback to a profile declared as billable API authentication requires an additional operator setting.
+An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults; changing it on an idle issue moves the issue to that route with a fresh conversation. A profile may set `reasoning` (`low`, `medium`, `high` or `xhigh`); without it each CLI uses its own default. Each project lists the profiles it permits. An explicitly rejected model or an exhausted subscription can fall back to the next permitted route, and other work continues. A usage limit holds that login until the reset time the CLI reports (Claude Code's `resetsAt`, for example) and is not counted against `max_turns`. Issues that have not started yet move to the fallback; an issue whose conversation is already on the held route waits for the reset and then resumes it, unless an operator moves it with `halfwild reroute`. When acceptance is uncertain, HalfWild retains the original execution for reconciliation instead of starting a second one. A fallback to a profile declared as billable API authentication requires an additional operator setting.
 
 Consultation is optional. The service example sets `consultants = ["second", "patch"]`. A worker can ask for advice with its question, what it tried and what it observed, and follow up with the same consultant. HalfWild saves the discussion with the issue and returns the advice on the worker's next turn. `max_consultations` (default 3) and `consultation_exchanges` (default 3) bound it per issue. A waiting issue releases its slot. A consultant profile can replace its agent's `args` or drop variables with `unset_env`, so it can run without the worker's push credentials ([per-profile overrides](docs/adapters.md#per-profile-overrides)).
 
@@ -103,6 +103,6 @@ Consultation is optional. The service example sets `consultants = ["second", "pa
 
 ## Verification
 
-Run `python3 -m unittest discover -s tests -v` for the model-free suite. The [release matrix](docs/release-matrix.md) lists acceptance cases and the [compatibility report](docs/compatibility.md) records live results by version. Agent CLIs and model availability depend on the operator's account.
+Run `python3 -m unittest discover -s tests -v` for the model-free suite. The [release matrix](docs/release-matrix.md) lists acceptance cases and the [compatibility report](docs/compatibility.md) records live results by version.
 
 [MIT License](LICENSE)
