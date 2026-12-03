@@ -27,7 +27,7 @@ flowchart LR
     C -. "optional advice" .-> K["Consultant route"]
 ```
 
-Each issue gets its own persistent clone on branch `halfwild/N`, and each turn resumes the agent's previous conversation, so uncommitted work and context carry over. The assignment states the turn's deadline; near it HalfWild asks the agent to checkpoint, and at it the turn is stopped and resumed later. Anything the agent left running is stopped when the turn ends. The agent reports where things stand with `halfwild report` (or a JSON object at the end of its final message), which is the only thing HalfWild reads:
+Each issue gets its own persistent clone on branch `halfwild/N`, and each turn resumes the agent's previous conversation, so uncommitted work and context carry over. Each issue also gets its own temporary directory, `tmp/PROJECT/N` under the state root (mode 0700), set as `TMPDIR`, `TMP` and `TEMP` for the agent; it is kept between turns and removed once the issue is closed on the tracker, and the clone after `workspace_retention_days` (default 7). The assignment states the turn's deadline; near it HalfWild asks the agent to checkpoint, and at it the turn is stopped and resumed later. Anything the agent left running is stopped when the turn ends. The agent reports where things stand with `halfwild report` (or a JSON object at the end of its final message), which is the only thing HalfWild reads:
 
 | Status | HalfWild's response |
 |---|---|
@@ -53,7 +53,7 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.8.1 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.8.2 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"

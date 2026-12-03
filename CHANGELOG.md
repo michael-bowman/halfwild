@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.2
+
+### Added
+- A temporary directory per issue. Each turn creates `tmp/PROJECT/N` under the state root (mode 0700) and sets `TMPDIR`, `TMP` and `TEMP` to it for every adapter. It is kept between turns, so a resumed conversation still finds its files, and through held, waiting and queued periods. It is removed once the issue is done (closed on the tracker) and no run for it is live, in the same tick that retires workspaces; the clone itself still follows `workspace_retention_days`. Removal never leaves the `tmp` directory and never follows a symlink. Workers had been leaving virtualenvs, database directories, image tarballs and screenshots in a small tmpfs `/tmp`, which filled its quota and broke tools on the host.
+- The assignment asks agents to use `$TMPDIR` for temporary files, never hard-coded `/tmp` paths.
+- `halfwild doctor` reports the size of the temporary directories and lists orphaned ones (issues no longer tracked, or done but not yet removed).
+
 ## 0.8.1
 
 ### Fixed
