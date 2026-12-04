@@ -76,6 +76,69 @@ class Recognition(unittest.TestCase):
         agents.route_error(lines)
 
 
+def agy_error_stream(error):
+    """Antigravity CLI 1.5.24 stream-json for a turn the provider refused.
+
+    The envelope is the one agy printed for a refused request on this host; the
+    quota wording is the CLI's own ("You have exhausted your quota on this
+    model.") and Gemini's capacity message, since no real quota was exhausted.
+    """
+    return [
+        json.dumps({"event": "init", "conversation_id": "c", "init": {"model": "gemini-4-neon-high"}}),
+        json.dumps({"event": "step_update", "step_update": {"conversation_id": "c", "step_index": 0,
+                                                            "state": "DONE", "step_type": "user_input"}}),
+        json.dumps({"event": "step_update", "step_update": {"conversation_id": "c", "step_index": 1,
+                                                            "state": "DONE", "step_type": "error_message"}}),
+        json.dumps({"event": "result", "result": {"conversation_id": "c", "status": "ERROR", "response": "",
+                                                  "error": error, "num_turns": 1, "finished_reason": "error"}}),
+    ]
+
+
+class GeminiRecognition(unittest.TestCase):
+    """Google AI plan limits reported by Antigravity CLI hold the login."""
+
+    def rejected(self, error):
+        with patch("halfwild.agents.time.time", return_value=NOW), self.assertRaises(Rejected) as caught:
+            agents.route_error(agy_error_stream(error))
+        return caught.exception
+
+    def test_quota_exhausted_holds_the_login(self):
+        exc = self.rejected("RESOURCE_EXHAUSTED (code 429): You have exhausted your quota on this model.")
+        self.assertEqual(str(exc), "provider usage limit")
+        self.assertTrue(exc.account_limit)
+        self.assertEqual(exc.delay, 300)
+
+    def test_capacity_message_waits_for_the_stated_reset(self):
+        exc = self.rejected("RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. "
+                            "Your quota will reset after 1h2m3s.")
+        self.assertTrue(exc.account_limit)
+        self.assertEqual(exc.delay, 3723)
+
+    def test_individual_quota_and_iso_reset(self):
+        exc = self.rejected("individual quota reached; resets at 2026-12-03T18:20:00Z")
+        self.assertEqual(exc.delay, 1800)
+
+    def test_retry_info_delay(self):
+        exc = self.rejected('RESOURCE_EXHAUSTED (code 429): {"error":{"details":[{"retryDelay":"42s"}]}}')
+        self.assertEqual(exc.delay, 42)
+
+    def test_reset_helper(self):
+        self.assertEqual(agents.gemini_reset("quota will reset after 2s.", NOW), NOW + 2)
+        self.assertEqual(agents.gemini_reset("reset after 5m", NOW), NOW + 300)
+        self.assertIsNone(agents.gemini_reset("resets at 2026-12-03t17:00:00z", NOW))  # already past
+        self.assertIsNone(agents.gemini_reset("no time here", NOW))
+
+    def test_location_refusal_is_still_a_location_hold(self):
+        exc = self.rejected("FAILED_PRECONDITION (code 400): User location is not supported for the API use.")
+        self.assertIn("location", str(exc))
+        self.assertIsNone(exc.delay)
+
+    def test_successful_turn_mentioning_quota_is_not_a_limit(self):
+        lines = agy_error_stream("x")[:1] + [json.dumps({"event": "result", "result": {
+            "conversation_id": "c", "status": "SUCCESS", "response": "Fixed the RESOURCE_EXHAUSTED retry path."}})]
+        agents.route_error(lines)
+
+
 class FailedTurn(unittest.TestCase):
     """The CLI exits 1 after printing the limit: a rejection, not a continued turn."""
 
@@ -89,6 +152,19 @@ class FailedTurn(unittest.TestCase):
             with patch.object(agents, "invocation", lambda kind, cfg, *a, **kw: cfg["command"]), \
                     self.assertRaises(Rejected) as caught:
                 agents.run_agent("claude", cfg, "m", "rid", work, "x", lambda: None, lambda: None, run_dir=run_dir)
+            self.assertTrue(caught.exception.account_limit)
+
+    def test_agy_exit_3_after_quota_error_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, work = Path(tmp, "run"), Path(tmp, "work")
+            run_dir.mkdir()
+            work.mkdir()
+            stream = agy_error_stream("RESOURCE_EXHAUSTED (code 429): You have exhausted your quota on this model.")
+            script = "import sys\nfor line in %r: print(line)\nsys.exit(3)" % (stream,)
+            cfg = {"command": [sys.executable, "-c", script]}
+            with patch.object(agents, "invocation", lambda kind, cfg, *a, **kw: cfg["command"]), \
+                    self.assertRaises(Rejected) as caught:
+                agents.run_agent("antigravity", cfg, "m", "rid", work, "x", lambda: None, lambda: None, run_dir=run_dir)
             self.assertTrue(caught.exception.account_limit)
 
 

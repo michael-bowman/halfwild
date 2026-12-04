@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.3
+
+### Fixed
+- The Antigravity CLI adapter now delivers the assignment. `agy` takes its prompt only as the `-p` argument and does not read standard input, so `agy -p -` with the request on stdin sent a literal `-`: the model answered "How can I help?" and never saw the issue. The prompt now tells the agent to read the turn's `request.txt`, like the OpenCode adapter, which keeps the assignment out of the command line and its size limits. Found with Antigravity CLI 1.5.24 before routing any issue to it; the 1.5.20 check in v0.3.0 had only confirmed that the CLI acknowledged a turn.
+- `--disable-slash-commands` is passed to `agy`, as the 0.3.0 notes already said.
+- A Google AI plan limit no longer uses up an issue's turns. `RESOURCE_EXHAUSTED`, "You have exhausted your quota on this model", "You have exhausted your capacity on this model" and "individual quota reached" end the run as `rejected` without counting a turn and hold the login until the reset the error states ("Your quota will reset after 1h2m3s", a `retryDelay`, or an ISO-8601 time), else for five minutes, the same handling Claude Code limits got in 0.8.1.
+
+### Changed
+- `native-route.json` records the model `agy` reports in its `init` event.
+
+### Documentation
+- The adapter guide gives an Antigravity profile example, how a region rejection on IPv6 can be avoided (IPv4 preference and `GODEBUG=netdns=cgo`) and how Google AI plan limits are handled. The compatibility report records a live Antigravity CLI 1.5.24 run.
+
 ## 0.8.2
 
 ### Added
