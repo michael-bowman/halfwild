@@ -1,5 +1,14 @@
 # Compatibility
 
+## v0.9.0: Gitea 28.4.0
+
+Checked live on the maintainer's VPS on 2026-12-04 against a throwaway Gitea 28.4.0 (single binary, HTTPS on localhost with a self-signed certificate trusted through `SSL_CERT_FILE` and `GIT_SSL_CAINFO`), driven by a separate HalfWild instance with its own configuration and state, one slot and Claude Code 2.1.335 on `claude-sonnet-5-5`.
+
+- **Selection and holds.** Three issues carried the project label: #1 `priority:2`, #2 `priority:1` with `halfwild:blocked`, #3 `priority:1` with `Depends on: #2`. HalfWild dispatched only #1; #2 waited as "tracker hold" and #3 as "dependency #2 is open" despite their higher priority.
+- **One real turn.** The worker committed the requested file on `halfwild/1`, pushed it through an environment credential helper, opened and merged pull request #4 through the Gitea API with the token sent on standard input, commented with the link, closed #1 and reported `done`. HalfWild recorded #1 `done` ("closed on the tracker") about 20 seconds after the worker was accepted and removed its temporary directory. The merged pull request was not listed as an issue.
+- **Reads.** `doctor` reached the repository; closure and comment activity (`since`) matched the server's state. No token appeared in HalfWild's state, logs or run directory.
+- **Found and fixed during the run.** The first clone failed certificate verification because the clone ran with a scrubbed environment; it now keeps the certificate-authority settings.
+
 ## v0.8.3: Antigravity CLI 1.5.24
 
 Checked live on the maintainer's VPS on 2026-12-04 with Antigravity CLI 1.5.24, `gemini-4-neon-high` on a Google AI subscription login, `GODEBUG=netdns=cgo` and IPv4 preferred.

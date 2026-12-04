@@ -62,9 +62,21 @@ HalfWild only passes these settings through. Removing variables takes away the c
 
 ## Git and the tracker
 
-HalfWild clones with the project's token over HTTPS and does not store it in the clone. The token comes from the environment variable named by `token_env`, or from the output of `token_command` (for example a secret-manager lookup), cached for an hour and refreshed on 401/403. The `token_env` variable is removed from agents' environment unless the project sets `share_token = true`. The agent pushes, opens reviews and comments with its own credentials, for example the operator's Git credential helper, `gh`/`glab` logins or a token in its environment. HalfWild's token only needs to read issues and clone.
+HalfWild clones with the project's token over HTTPS and does not store it in the clone. The token comes from the environment variable named by `token_env`, or from the output of `token_command` (for example a secret-manager lookup), cached for an hour and refreshed on 401/403. The `token_env` variable is removed from agents' environment unless the project sets `share_token = true`. The agent pushes, opens reviews and comments with its own credentials, for example the operator's Git credential helper, `gh`/`glab`/`tea` logins or a token in its environment. HalfWild's token only needs to read issues and clone.
 
-The built-in trackers target github.com and gitlab.com by default. Set `host` on a project for a self-hosted GitLab (`host = "gitlab.example.edu"`, API at `/api/v4`) or GitHub Enterprise Server (`host = "github.example.com"`, API at `/api/v3`). A project's tracker, host and repository form its permanent identity.
+The built-in trackers target github.com and gitlab.com by default. Set `host` on a project for a self-hosted GitLab (`host = "gitlab.example.edu"`, API at `/api/v4`) or GitHub Enterprise Server (`host = "github.example.com"`, API at `/api/v3`). `tracker = "gitea"` covers Gitea and Forgejo (API at `/api/v1`, `Authorization: token ...`); it has no default host, so `host` is required, for example `host = "codeberg.org"`. A project's tracker, host and repository form its permanent identity.
+
+HalfWild always uses HTTPS. For a server with a private certificate authority, set `SSL_CERT_FILE` (or `SSL_CERT_DIR`) in HalfWild's environment to a bundle that includes it; HalfWild's tracker client and its clone both honour it, as do `GIT_SSL_CAINFO` and `GIT_SSL_CAPATH` for the clone. Agents inherit the same variables.
+
+### Gitea and Forgejo for agents
+
+HalfWild selects issues by label, reads `priority:N` labels, `halfwild:blocked` and `Depends on: #N` exactly as on the other trackers, and skips pull requests, which Gitea lists among issues. It never opens, merges or closes anything; the agent does that with its own access. A Gitea token with `write:repository` and `write:issue` scopes is enough for an agent to push, open and merge a pull request, comment and close the issue. Keep it out of command lines, where other processes can read it:
+
+- **Git push.** A credential helper that answers from the environment, for example a script on the agent's `GIT_CONFIG_*` credential helper path that prints `username=oauth2` and `password=$GITEA_TOKEN`.
+- **API.** Send the header on standard input, not as an argument: `printf 'Authorization: token %s\n' "$GITEA_TOKEN" | curl -sS -H @- -H 'Content-Type: application/json' -X POST "https://HOST/api/v1/repos/OWNER/REPO/pulls" -d '{"head":"halfwild/7","base":"main","title":"..."}'`. Merge with `POST .../pulls/N/merge` and `{"Do":"merge"}`, comment with `POST .../issues/N/comments`, close with `PATCH .../issues/N` and `{"state":"closed"}`.
+- **`tea` CLI.** Add the login once with `tea login add`, letting it prompt for the token rather than passing `--token` on a command line; afterwards `tea pr create`, `tea pr merge`, `tea comment` and `tea issue close` use the stored login.
+
+Tell agents how to reach the tracker the same way as for GitHub and GitLab: in their own configuration (`AGENTS.md`, `CLAUDE.md`), the project's `instructions` file or the issue itself. With `share_token = true` the project's `token_env` variable stays in the agents' environment, so one token can serve both if it has the write scopes.
 
 ## Named authentication profiles
 

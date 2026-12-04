@@ -127,6 +127,24 @@ class Workspace(unittest.TestCase):
         self.assertIn(("checkout", "-q", "-B", "halfwild/7", "origin/halfwild/7"), calls)
 
 
+class GitEnvironment(unittest.TestCase):
+    def test_clone_keeps_ca_settings_but_not_other_variables(self):
+        from halfwild import gitops
+
+        seen = {}
+
+        def run(cmd, env, **kw):
+            seen.update(env)
+            return type("P", (), dict(returncode=0, stdout=b"", stderr=b""))()
+
+        extra = {"SSL_CERT_FILE": "/etc/private-ca.pem", "GIT_SSL_CAINFO": "/etc/git-ca.pem", "GITEA_TOKEN": "x"}
+        with patch.dict("os.environ", extra), patch.object(gitops.subprocess, "run", run):
+            gitops.git(None, "version")
+        self.assertEqual((seen["SSL_CERT_FILE"], seen["GIT_SSL_CAINFO"]), ("/etc/private-ca.pem", "/etc/git-ca.pem"))
+        self.assertNotIn("GITEA_TOKEN", seen)
+        self.assertNotIn("SSL_CERT_DIR", seen)
+
+
 class GitMessages(unittest.TestCase):
     def test_git_diagnostic_drops_hints_and_credentials(self):
         from halfwild.gitops import diagnostic

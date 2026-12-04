@@ -4,7 +4,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-HalfWild consumes issues from GitLab or GitHub and dispatches them to coding agents while keeping track of each issue's turns, dependencies, holds and timed waits, which agent, model and login it runs on, and when each login's usage limit resets. It resumes each issue in its own clone and conversation, moves new work to a fallback route when a model is rejected or a subscription runs out, and keeps all of this in SQLite so a restart never loses or repeats a turn.
+HalfWild consumes issues from GitHub, GitLab or Gitea (including Forgejo and Codeberg) and dispatches them to coding agents while keeping track of each issue's turns, dependencies, holds and timed waits, which agent, model and login it runs on, and when each login's usage limit resets. It resumes each issue in its own clone and conversation, moves new work to a fallback route when a model is rejected or a subscription runs out, and keeps all of this in SQLite so a restart never loses or repeats a turn.
 
 For example, Claude Code can work on a GitHub client while Codex CLI works on a GitLab service. HalfWild is the traffic coordinator: it decides what runs where and when. The agent does the work, with whatever tools and access its operator gave it, and closes the issue when it is done. Independent issues proceed while another waits on a dependency, a person or a usage limit.
 
@@ -18,7 +18,7 @@ For example, Claude Code can work on a GitHub client while Codex CLI works on a 
 
 ```mermaid
 flowchart LR
-    T[(GitHub / GitLab issues)] -- "labelled halfwild" --> C["Controller<br/>SQLite state, slots, routes"]
+    T[(GitHub / GitLab / Gitea issues)] -- "labelled halfwild" --> C["Controller<br/>SQLite state, slots, routes"]
     C -- "reserve run, pin route" --> W["Detached worker"]
     W -- "issue, its own clone on halfwild/N,<br/>resumed conversation" --> A["Agent CLI<br/>Codex · Claude Code · OpenCode<br/>OpenClaw · Antigravity"]
     A -- "does the work: commits, pushes,<br/>reviews, closes the issue" --> T
@@ -53,7 +53,7 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.8.3 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.9.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -70,6 +70,17 @@ Install and sign in to the agent CLIs you intend to use; [the adapter guide](doc
 
 ```sh
 install -Dm600 examples/backlog.toml ~/.config/halfwild/config.toml
+```
+
+Set `tracker` to `github`, `gitlab` or `gitea`. GitHub and GitLab default to github.com and gitlab.com; `host` points either at a self-hosted server. Gitea has no default host, and the same kind covers Forgejo, which speaks the same API:
+
+```toml
+[projects.site]
+tracker = "gitea"            # Gitea or Forgejo
+host = "codeberg.org"        # required for Gitea
+repo = "your-org/your-repo"
+token_env = "HALFWILD_GITEA_TOKEN"
+label = "halfwild"
 ```
 
 HalfWild's own token only needs to read issues and clone; give it as an environment variable (`token_env`) or a command such as a secret-manager lookup (`token_command`). Either way it is removed from the agents' environment. Agents run in your environment as you, so give each one the permissions and credentials its work needs through its own configuration or the `args` setting. Run `halfwild doctor` to check connections and CLIs, then `halfwild serve`. `halfwild status --table` summarizes every tracked issue, and `halfwild pause PROJECT --reason "..."` stops new turns for a project until `halfwild resume PROJECT`. Set `notify` to a command (such as the [Telegram example](examples/notify-telegram.sh)) or `notify_url` to a webhook to hear about held issues, uncertain runs and login holds. A [systemd user unit](examples/halfwild.service) is included.

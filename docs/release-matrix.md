@@ -10,6 +10,6 @@ Since v0.4.0 HalfWild is a dispatcher only: the agent owns the work and the trac
 | Dispatch contract | `done`, `continue`, `blocked`, `depends_on` and missing statuses; turn limit; tracker closure; reopened issue; requeue | Phase follows the status and the tracker only; work is never inspected |
 | Live fallback | Nonexistent model, same/auth-approved alternate | Observable rejection, then the alternate route closes the issue |
 | Consultation | Question, escalating evidence, rejection fallback, exhausted ladder, restart and dependency waits | Same issue receives advice; bounded calls; dependency needs no consultant |
-| Live dispatch | Each adapter on GitHub and GitLab, plus a dependent pair | The agent pushes `halfwild/N`, closes or hands off the issue, and the dependent starts only after closure |
+| Live dispatch | Each adapter on GitHub and GitLab, at least one on Gitea, plus a dependent pair | The agent pushes `halfwild/N`, closes or hands off the issue, and the dependent starts only after closure |
 
 The [compatibility report](compatibility.md) records executed results by version, separating deterministic tests from live provider runs.

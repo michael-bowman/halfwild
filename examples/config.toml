@@ -2,8 +2,9 @@ slots = 2
 interval = 15
 
 [projects.example]
-tracker = "gitlab" # or "github"
-# host = "gitlab.example.edu" # self-hosted GitLab or GitHub Enterprise Server
+tracker = "gitlab" # or "github", or "gitea" (also Forgejo)
+# host = "gitlab.example.edu" # self-hosted GitLab or GitHub Enterprise Server;
+#                             # required for gitea, e.g. "codeberg.org" or "gitea.example.com"
 repo = "your-group/your-project"
 token_env = "HALFWILD_TRACKER_TOKEN" # read access is enough for HalfWild itself
 # token_command = ["bws-get", "GITLAB_TOKEN"] # or fetch it from a secret manager

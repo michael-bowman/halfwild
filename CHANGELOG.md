@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+- Gitea tracker, which also covers Forgejo (and so Codeberg): `tracker = "gitea"` with a required `host`, since there is no default server. HalfWild reads `https://HOST/api/v1/repos/OWNER/REPO` with `Authorization: token ...`, pages issues 50 at a time (Gitea's default `MAX_RESPONSE_ITEMS`) with `limit`, asks for `type=issues` and still skips any row with a `pull_request`, checks closure on the issue itself and reads activity from issue comments with `since`. Label selection, `priority:N`, `halfwild:blocked`, `Depends on: #N`, `profile:NAME` and the rate-limit, no-redirect and token refresh handling work as on GitHub and GitLab. Tokens come from `token_env` or `token_command` as before. The identity of a Gitea project is `gitea@HOST`.
+- The workspace clone honours `SSL_CERT_FILE`, `SSL_CERT_DIR`, `GIT_SSL_CAINFO` and `GIT_SSL_CAPATH` from HalfWild's environment, so a self-hosted tracker with a private certificate authority works for the clone as it already did for the tracker client. No other variables reach the clone.
+
+### Documentation
+- README tracker list and a Gitea configuration example; the adapter guide describes the Gitea API and how agents push, open and merge pull requests, comment and close issues with `tea` or the API while keeping the token off command lines; the example configuration and release matrix mention Gitea. The compatibility report records a live end-to-end run against Gitea 28.4.0.
+
 ## 0.8.3
 
 ### Fixed

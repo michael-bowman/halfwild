@@ -8,6 +8,9 @@ import time
 from pathlib import Path
 
 
+CA_SETTINGS = ("SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH")
+
+
 def git(repo, *args, tracker=None):
     env = {
         "PATH": os.defpath,
@@ -16,6 +19,9 @@ def git(repo, *args, tracker=None):
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
     }
+    # A self-hosted tracker with a private CA: honour the operator's trust settings,
+    # as the tracker's own HTTPS client does.
+    env.update({k: os.environ[k] for k in CA_SETTINGS if os.environ.get(k)})
     opts = [
         "-c",
         "core.hooksPath=/dev/null",

@@ -23,7 +23,8 @@ def rate_limit_delay(status, headers, body, now=None):
     """Return seconds to wait if this HTTP error is a rate limit, else None.
 
     GitHub signals primary and secondary limits with 403 as well as 429, and
-    reports resets as epoch seconds; GitLab uses 429 with RateLimit-Reset.
+    reports resets as epoch seconds; GitLab uses 429 with RateLimit-Reset, and
+    Gitea or Forgejo (when an operator enables API rate limiting) 429 alone.
     """
     now = time.time() if now is None else now
     retry_after = (headers.get("Retry-After") or "").strip()
@@ -47,14 +48,19 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+KINDS = ("github", "gitlab", "gitea")
 DEFAULT_HOSTS = {"github": "github.com", "gitlab": "gitlab.com"}
 
 
 def host(project):
-    """Tracker web host: github.com, gitlab.com, or an operator-set self-hosted name."""
-    if project.get("tracker") not in DEFAULT_HOSTS:
+    """Tracker web host: github.com, gitlab.com, or an operator-set self-hosted name.
+
+    Gitea (and Forgejo, which speaks the same API) has no default host."""
+    if project.get("tracker") not in KINDS:
         raise ValueError("unknown tracker")
-    value = project.get("host") or DEFAULT_HOSTS[project["tracker"]]
+    value = project.get("host") or DEFAULT_HOSTS.get(project["tracker"])
+    if not value:
+        raise ValueError("tracker gitea needs host, such as codeberg.org or gitea.example.com")
     if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::\d{1,5})?", value):
         raise ValueError("host must be a bare hostname such as gitlab.example.edu")
     return value.lower()
@@ -71,7 +77,8 @@ class Tracker:
     def __init__(self, project):
         self.kind = project["tracker"]
         self.gh = self.kind == "github"
-        if self.kind not in ("github", "gitlab"):
+        self.gitea = self.kind == "gitea"
+        if self.kind not in KINDS:
             raise ValueError("unknown tracker")
         self.repo = project["repo"]
         if not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", self.repo) or any(
@@ -89,6 +96,8 @@ class Tracker:
                 else f"https://{self.host}/api/v3"
             )
             self.base = api + "/repos/" + self.repo
+        elif self.gitea:
+            self.base = f"https://{self.host}/api/v1/repos/" + self.repo
         else:
             self.base = (
                 f"https://{self.host}/api/v4/projects/"
@@ -102,6 +111,8 @@ class Tracker:
         if self.gh:
             headers["Authorization"] = "Bearer " + self.token
             headers["X-GitHub-Api-Version"] = "2022-11-28"
+        elif self.gitea:
+            headers["Authorization"] = "token " + self.token
         else:
             headers["PRIVATE-TOKEN"] = self.token
         body = None
@@ -134,24 +145,28 @@ class Tracker:
         return json.loads(raw) if raw else None
 
     def pages(self, path, **params):
+        # Gitea caps pages at its MAX_RESPONSE_ITEMS (50 by default) and names the size `limit`.
+        size = 50 if self.gitea else 100
         for page in range(1, 1001):
-            params.update(page=page, per_page=100)
+            params.update({"page": page, "limit" if self.gitea else "per_page": size})
             rows = self.call(path + "?" + urllib.parse.urlencode(params))
             yield from rows
-            if len(rows) < 100:
+            if len(rows) < size:
                 return
         raise ValueError("tracker pagination limit")
 
     def issues(self):
+        gl = not (self.gh or self.gitea)  # GitLab names fields and states differently
+        extra = {"type": "issues"} if self.gitea else {}
         for i in self.pages(
-            "/issues", state="open" if self.gh else "opened", labels=self.label
+            "/issues", state="opened" if gl else "open", labels=self.label, **extra
         ):
-            if self.gh and "pull_request" in i:
+            if i.get("pull_request") is not None:  # GitHub and Gitea list pull requests as issues
                 continue
             yield dict(
-                number=i["number" if self.gh else "iid"],
+                number=i["iid" if gl else "number"],
                 title=i["title"],
-                body=i.get("body" if self.gh else "description") or "",
+                body=i.get("description" if gl else "body") or "",
                 labels=[v["name"] if isinstance(v, dict) else v for v in i["labels"]],
                 updated_at=epoch(i.get("updated_at")),
             )
@@ -161,9 +176,10 @@ class Tracker:
 
     def activity(self, n, since):
         """Whether issue ``n`` has a non-system comment created or edited after ``since``."""
-        if self.gh:
+        if self.gh or self.gitea:
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))
-            rows = self.call(f"/issues/{n}/comments?" + urllib.parse.urlencode(dict(since=stamp, per_page=100)))
+            query = {"since": stamp} if self.gitea else {"since": stamp, "per_page": 100}
+            rows = self.call(f"/issues/{n}/comments?" + urllib.parse.urlencode(query))
         else:
             rows = self.call(f"/issues/{n}/notes?sort=desc&order_by=updated_at&per_page=50")
         return any(

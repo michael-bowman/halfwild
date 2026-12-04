@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "halfwild"
 dynamic = ["version"]
-description = "Durable dispatcher that puts subscription coding-agent CLIs to work on GitHub and GitLab issues"
+description = "Durable dispatcher that puts subscription coding-agent CLIs to work on GitHub, GitLab and Gitea issues"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "Michael Bowman" }]
-keywords = ["coding-agents", "dispatcher", "github", "gitlab", "claude-code", "codex", "automation"]
+keywords = ["coding-agents", "dispatcher", "github", "gitlab", "gitea", "forgejo", "claude-code", "codex", "automation"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
