@@ -24,7 +24,7 @@ Each agent entry accepts:
 | claude | `claude -p --session-id ID` or `--resume ID`, `--model MODEL [--effort LEVEL] --output-format stream-json --verbose ARGS` (request on stdin) | `["--dangerously-skip-permissions"]`, or `["--permission-mode", "acceptEdits"]` plus allowed tools |
 | opencode | `opencode run --standalone --format json -m MODEL[#LEVEL] [--session ID] ARGS --file runs/RUN/request.txt` | OpenCode's own `permission` configuration |
 | openclaw | `openclaw --profile halfwild agent --local --agent main --model MODEL --session-id ID [--thinking LEVEL] --json ARGS --message-file runs/RUN/request.txt` | The `halfwild` OpenClaw profile's tool settings |
-| antigravity | `agy --output-format stream-json --model MODEL [--effort LEVEL] [--conversation ID] ARGS -p -` (request on stdin) | `["--dangerously-skip-permissions"]` |
+| antigravity | `agy --output-format stream-json --model MODEL [--effort LEVEL] [--conversation ID] --disable-slash-commands ARGS -p "Carry out the HalfWild assignment in runs/RUN/request.txt."` | `["--dangerously-skip-permissions"]` |
 
 For example:
 
@@ -105,4 +105,27 @@ HOME="$HOME/.config/halfwild/profiles/opencode" opencode auth login
 
 ### Antigravity CLI
 
-Antigravity CLI (`agy`) lets a Google AI subscription work the backlog. List models with `agy models` and use an exact name. Google enforces regional availability: a provider location rejection is classified as an account-level hold on that login, and other work continues.
+Antigravity CLI (`agy`) lets a Google AI subscription work the backlog. List models with `agy models` and use an exact name, such as `gemini-4-neon-high`. `agy` takes its prompt only as the `-p` argument and does not read standard input, so HalfWild leaves the assignment in `runs/RUN/request.txt` and the prompt tells the agent to read that file; the assignment's size is not limited by the command line. Slash-command expansion is turned off with `--disable-slash-commands`.
+
+```toml
+[profiles.neon]
+adapter = "antigravity"
+model = "gemini-4-neon-high"
+auth = "google-ai"
+fallbacks = ["opus"]          # a route on another adapter is fine
+
+[auth_profiles.google-ai]
+method = "subscription"
+profile = "~"                 # the login made with an interactive `agy` sign-in
+
+[agents.antigravity]
+command = ["agy"]
+args = ["--dangerously-skip-permissions"]
+
+[agents.antigravity.env]
+GODEBUG = "netdns=cgo"        # see the note on regions below
+```
+
+Google enforces regional availability. A provider location rejection ("User location is not supported", `LOCATION_NOT_ELIGIBLE`) is classified as an account-level hold on that login, and other work continues. A host whose IPv6 address geolocates to an unsupported region can still use IPv4: prefer IPv4 in `/etc/gai.conf` (`precedence ::ffff:0:0/96 100`) and set `GODEBUG = "netdns=cgo"` in the agent's `env`, because `agy`'s built-in Go resolver ignores `gai.conf`. An alias in a shell profile does not reach HalfWild's agents.
+
+A Google AI plan limit ends the turn with an error such as `RESOURCE_EXHAUSTED (code 429): You have exhausted your quota on this model.`. HalfWild ends the run as `rejected` without counting a turn and holds the login until the reset time the error states ("Your quota will reset after 1h2m3s", a `retryDelay`, or an ISO-8601 time), or for five minutes when it states none, like any other usage limit. `agy usage` shows the plan's weekly and five-hour limits and when they reset.

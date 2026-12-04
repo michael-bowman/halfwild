@@ -1,9 +1,10 @@
 """Adapter contracts that need no CLI or model.
 
-Antigravity event shapes are copied from Antigravity CLI 1.5.20 stream-json output.
+Antigravity event shapes are copied from Antigravity CLI 1.5.20 and 1.5.24 stream-json output.
 """
 
 import json
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -34,13 +35,24 @@ def result(status, response="", error=None):
 
 
 class AntigravityAdapter(unittest.TestCase):
-    def test_invocation_reads_prompt_from_stdin(self):
-        argv = agents.invocation("antigravity", {"command": ["/opt/bin/agy"]}, "gemini-3.8-flash-medium", "rid", "/run/request.txt")
+    def test_invocation_points_the_prompt_at_the_request_file(self):
+        argv = agents.invocation(
+            "antigravity", {"command": ["/opt/bin/agy"], "args": ["--dangerously-skip-permissions"]},
+            "gemini-4-neon-high", "rid", "/run/request.txt",
+        )
         self.assertEqual(argv[0], "/opt/bin/agy")
-        self.assertEqual(argv[-2:], ["-p", "-"])
-        self.assertEqual(argv[argv.index("--model") + 1], "gemini-3.8-flash-medium")
+        self.assertEqual(argv[-2], "-p")
+        self.assertIn("/run/request.txt", argv[-1])
+        self.assertNotIn("-", argv[1:])  # "-p -" made agy answer a literal "-"
+        self.assertIn("--disable-slash-commands", argv)
+        self.assertLess(argv.index("--dangerously-skip-permissions"), argv.index("-p"))
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-high")
         self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
-        self.assertIn("antigravity", agents.STDIN_ADAPTERS)
+        self.assertNotIn("antigravity", agents.STDIN_ADAPTERS)
+
+    def test_reported_model_comes_from_the_init_event(self):
+        init = json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "gemini-4-neon-high"}})
+        self.assertEqual(agents.observed_models("antigravity", [init]), ["gemini-4-neon-high"])
 
     def test_default_command(self):
         self.assertEqual(agents.invocation("antigravity", {}, "m", "rid", "r")[0], "antigravity")
@@ -188,6 +200,30 @@ class RunAgent(unittest.TestCase):
         self.assertEqual(acks, [1])
         self.assertTrue((self.work.parent / "agent.log").read_text())
         self.assertEqual((self.work.parent / "request.txt").read_text(), "do it")
+
+    def test_antigravity_assignment_reaches_a_cli_that_only_reads_its_prompt_argument(self):
+        # Like agy 1.5.24: the prompt is the -p argument and stdin is ignored.
+        # The stand-in "model" follows a file path named in the prompt, the way
+        # the agent reads request.txt, and only then sees the assignment.
+        fake = Path(self.tmp.name) / "agy.py"
+        fake.write_text(
+            "import json, re, sys\n"
+            "argv = sys.argv[1:]\n"
+            "prompt = argv[argv.index('-p') + 1]\n"
+            "seen = prompt\n"
+            "for path in re.findall(r'(/\\S+?request\\.txt)', prompt):\n"
+            "    seen += open(path).read()\n"
+            "print(json.dumps({'event': 'init', 'conversation_id': 'c9', 'init': {'model': argv[argv.index('--model') + 1]}}))\n"
+            "reply = '{\"status\":\"done\"}' if 'MARKER-4417' in seen else 'How can I help?'\n"
+            "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c9', 'status': 'SUCCESS', 'response': reply}}))\n"
+        )
+        cfg = {"command": [sys.executable, str(fake)], "args": ["--dangerously-skip-permissions"]}
+        turn = agents.run_agent("antigravity", cfg, "gemini-4-neon-high", "rid", self.work,
+                                "Assignment MARKER-4417: do it.", lambda: None, lambda: None)
+        self.assertEqual(turn["reply"], {"status": "done"})
+        self.assertEqual(turn["session"], "c9")
+        route = json.loads((self.work.parent / "native-route.json").read_text())
+        self.assertEqual(route["reported_models"], ["gemini-4-neon-high"])
 
     def test_agent_timeout_is_reported_as_a_timeout(self):
         script = "import json,time; print(json.dumps({'type':'system'}), flush=True); time.sleep(30)"

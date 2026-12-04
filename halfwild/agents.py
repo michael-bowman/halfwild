@@ -4,6 +4,7 @@ HalfWild does not inspect, restrict or publish the agent's work. The agent runs
 in the operator's own environment and owns everything inside the job.
 """
 
+import datetime
 import fcntl
 import json
 import os
@@ -231,10 +232,18 @@ def invocation(kind, cfg, model, rid, request_file, *, session=None, reasoning=N
             "--json",
         ] + extra + ["--message-file", str(request_file)]
     if kind == "antigravity":
-        # Antigravity CLI reads the prompt from stdin with "-p -".
-        return exe + ["--output-format", "stream-json", "--model", model] + (
-            ["--effort", reasoning] if reasoning else []
-        ) + (["--conversation", session] if session else []) + extra + ["-p", "-"]
+        # Antigravity CLI takes the prompt only as the -p argument; it does not
+        # read stdin, and "-p -" sends a literal "-". The assignment stays in
+        # request.txt (no argv size limit) and the prompt points the agent at it.
+        return exe + [
+            "--output-format",
+            "stream-json",
+            "--model",
+            model,
+            *(["--effort", reasoning] if reasoning else []),
+            *(["--conversation", session] if session else []),
+            "--disable-slash-commands",
+        ] + extra + ["-p", f"Carry out the HalfWild assignment in {request_file}."]
     raise ValueError("unsupported agent")
 
 
@@ -260,8 +269,8 @@ def session_id(kind, lines, rid, resumed=None):
     return resumed
 
 
-# Adapters that receive the request on stdin rather than as an attached file.
-STDIN_ADAPTERS = ("codex", "claude", "antigravity")
+# Adapters that receive the request on stdin rather than as a file named in argv.
+STDIN_ADAPTERS = ("codex", "claude")
 
 # Native events that prove the CLI accepted the request.
 ACK_EVENTS = {
@@ -429,6 +438,26 @@ def route_error(lines):
             None,
             account_limit=True,
         )
+    # Antigravity CLI ends a turn that hit a Google AI plan limit with a
+    # result error such as "RESOURCE_EXHAUSTED (code 429): You have exhausted
+    # your quota on this model." or Gemini's "You have exhausted your capacity
+    # on this model. Your quota will reset after 18h31m7s." It retries short
+    # rate limits itself, so a terminal quota error is a limit on the login.
+    if any(
+        x in message
+        for x in (
+            "resource_exhausted",
+            "exhausted your quota",
+            "exhausted your capacity",
+            "individual quota reached",
+        )
+    ):
+        resets_at = gemini_reset(message)
+        raise Rejected(
+            "provider usage limit",
+            max(1, resets_at - time.time()) if resets_at else 300,
+            account_limit=True,
+        )
     if any(
         x in message
         for x in (
@@ -481,6 +510,29 @@ def route_error(lines):
         )
 
 
+def gemini_reset(message, now=None):
+    """Epoch at which a Google AI quota error says the quota returns, or None.
+
+    Reads "reset after 18h31m7s", a google.rpc RetryInfo "retryDelay": "34s"
+    and an ISO-8601 UTC time after "reset" (as ``agy usage`` prints them).
+    """
+    now = time.time() if now is None else now
+    after = re.search(r"reset(?:s)? after ((?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?s)?)", message)
+    if after and after[1]:
+        parts = re.findall(r"(\d+(?:\.\d+)?)([hms])", after[1])
+        seconds = sum(float(n) * {"h": 3600, "m": 60, "s": 1}[u] for n, u in parts)
+        return now + seconds
+    delay = re.search(r'retrydelay\\?"?\s*:\s*\\?"(\d+(?:\.\d+)?)s', message)
+    if delay:
+        return now + float(delay[1])
+    stamp = re.search(r"reset\w*[^0-9]{0,24}(\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2})(?:\.\d+)?z", message)
+    if stamp:
+        moment = datetime.datetime.strptime(stamp[1], "%Y-%m-%dt%H:%M:%S")
+        at = moment.replace(tzinfo=datetime.timezone.utc).timestamp()
+        return at if at > now else None
+    return None
+
+
 def utc_clock_reset(message, now=None):
     """Epoch of "resets 6:20pm (utc)" in a lower-cased message, or None.
 
@@ -530,6 +582,8 @@ def observed_models(kind, lines):
                 "turn.started",
             ):
                 candidates.append(obj.get("model"))
+            elif kind == "antigravity" and obj.get("event") == "init":
+                candidates.append((obj.get("init") or {}).get("model"))
     return sorted(
         {
             v

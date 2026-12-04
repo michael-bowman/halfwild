@@ -1,5 +1,14 @@
 # Compatibility
 
+## v0.8.3: Antigravity CLI 1.5.24
+
+Checked live on the maintainer's VPS on 2026-12-04 with Antigravity CLI 1.5.24, `gemini-4-neon-high` on a Google AI subscription login, `GODEBUG=netdns=cgo` and IPv4 preferred.
+
+- **The v0.8.2 invocation lost the assignment.** `agy -p -` with a question on standard input answered "Hi! How can I help you today?"; the same question as the `-p` argument answered it. `agy -p` without an argument and `--input-format stream-json` printed usage. A test now runs a stand-in CLI that reads only its `-p` argument through the real launcher.
+- **Through HalfWild's launcher.** A first turn in a disposable Git repository read `request.txt` from the run directory, created and committed the requested file and replied `{"status":"done"}`; `native-route.json` recorded `gemini-4-neon-high` from the `init` event. A second turn resumed the conversation with `--conversation` and recalled the file's path.
+- **Region.** Without `GODEBUG=netdns=cgo` the same host was refused with `FAILED_PRECONDITION (code 400): User location is not supported for the API use.` (exit code 3), which HalfWild holds as a location rejection on the login.
+- **Usage limits.** No plan limit was reached during the check. The classifier follows the CLI's own messages ("You have exhausted your quota on this model.", "individual quota reached") and Gemini's `RESOURCE_EXHAUSTED` capacity message, in the result-event error envelope observed for the region refusal.
+
 ## v0.5.0
 
 Session resume was checked against the real CLIs before release: Codex CLI resumed a thread by the `thread_id` from its `thread.started` event, and Claude Code resumed a session by the ID HalfWild assigned; both recalled a word from the previous turn. Process custody, deadlines, reports, wake, routing knobs and migrations are covered by the deterministic suite. Live results from running HalfWild's own backlog on the maintainer's projects are recorded below as they accumulate.
@@ -17,7 +26,7 @@ v0.4.0 changes what an agent turn is: the agent now does the issue's work itself
 
 ## v0.3.0: Antigravity CLI adapter
 
-Antigravity CLI 1.5.20 ran inside the HalfWild sandbox from a disposable copy of a dedicated signed-in profile, accepted the request on stdin and acknowledged it through its `init` event. The provider then refused service for the test host's region, and HalfWild classified that refusal as an account-level hold on the login profile. A completed model turn and a verified fix on GitHub or GitLab have not been recorded yet.
+Antigravity CLI 1.5.20 ran inside the HalfWild sandbox from a disposable copy of a dedicated signed-in profile, acknowledged the request through its `init` event (v0.8.3 found that the CLI never read the request from stdin). The provider then refused service for the test host's region, and HalfWild classified that refusal as an account-level hold on the login profile. A completed model turn and a verified fix on GitHub or GitLab have not been recorded yet.
 
 ## v0.2.0 fixture results
 

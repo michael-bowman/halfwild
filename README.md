@@ -46,14 +46,14 @@ New comments or description edits wake a held or handed-off issue for another tu
 | `claude` | Claude Code (`claude -p`) | Claude subscription |
 | `opencode` | OpenCode (`opencode run --standalone`) | Provider OAuth or API key |
 | `openclaw` | OpenClaw embedded agent | OpenAI OAuth or native Claude route |
-| `antigravity` | Antigravity CLI (`agy -p -`) | Google AI subscription |
+| `antigravity` | Antigravity CLI (`agy -p`) | Google AI subscription |
 
 ## Install and try a restart
 
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.8.2 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.8.3 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
