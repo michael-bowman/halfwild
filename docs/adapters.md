@@ -15,7 +15,7 @@ Each agent entry accepts:
 | `env` | Extra environment variables for the agent. |
 | `timeout` | Seconds before a turn is stopped and queued to resume (default 3600). |
 | `grace` | Seconds processes the agent left running get before they are stopped (default 10). |
-| `reasoning` | `low`, `medium`, `high` or `xhigh`; unset uses the CLI's default. Profiles can set it too, and a `reasoning:LEVEL` issue label overrides both. |
+| `reasoning` | `low`, `medium`, `high` or `xhigh` (Codex also accepts `max`, `ultra` and `persistent`; OpenClaw accepts `low`, `medium` and `high`); unset uses the CLI's default. Profiles can set it too, and a `reasoning:LEVEL` issue label overrides both. |
 | `fast` | `true` for the CLI's fast mode (Codex only). |
 
 | Adapter | Headless invocation | Typical permission `args` |
@@ -44,6 +44,7 @@ A profile uses its adapter's settings unless it overrides them. That lets two pr
 | Key | Meaning |
 |---|---|
 | `args` | Replaces the agent's `args` for this profile. |
+| `timeout` | Replaces the agent's `timeout` (seconds, positive number) for this profile's turn deadline. |
 | `env` | Added to the agent's `env`, overriding variables with the same name. |
 | `unset_env` | Variable names removed from the agent's environment, both the agent's `env` and the environment HalfWild inherited. |
 

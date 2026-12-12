@@ -57,6 +57,21 @@ class TurnTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fast mode"):
             agents.check_settings("claude", None, True)
         agents.check_settings("codex", "xhigh", True)
+        for level in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
+            with self.subTest(codex_level=level):
+                agents.check_settings("codex", level)
+                fresh = agents.invocation("codex", {}, "m", "rid", "r", reasoning=level)
+                resumed = agents.invocation("codex", {}, "m", "rid", "r", session="th-1", reasoning=level)
+                expected = f'model_reasoning_effort="{level}"'
+                self.assertIn(expected, fresh)
+                self.assertEqual(fresh[fresh.index(expected) - 1], "-c")
+                self.assertIn(expected, resumed)
+                self.assertEqual(resumed[resumed.index(expected) - 1], "-c")
+        for adapter in ("claude", "antigravity", "opencode", "openclaw"):
+            for level in ("max", "ultra", "persistent"):
+                with self.subTest(adapter=adapter, level=level):
+                    with self.assertRaisesRegex(ValueError, "reasoning level"):
+                        agents.check_settings(adapter, level)
 
     def test_session_id_is_captured_from_codex_events(self):
         script = ("import json; print(json.dumps({'type':'thread.started','thread_id':'th-9'}));"
@@ -182,9 +197,22 @@ class EngineTests(unittest.TestCase):
         self.issues[0]["labels"] = ["reasoning:high", "fast:on"]
         self.e.discover()
         self.assertEqual((self.spec()["reasoning"], self.spec()["fast"]), ("high", True))
+        for level in ("max", "ultra", "persistent"):
+            self.issues[0]["labels"] = [f"reasoning:{level}"]
+            self.assertEqual(self.e.discover(), {("p", 1)})
+            self.assertEqual(self.spec()["reasoning"], level)
         self.issues[0]["labels"] = ["reasoning:extreme"]
         self.assertEqual(self.e.discover(), set())
         self.assertIn("does not support reasoning level", self.job()["reason"])
+        # Non-codex profile rejects codex-only reasoning labels during discovery.
+        self.conf["profiles"]["claude_p"] = dict(adapter="claude", model="c", auth="a")
+        self.conf["agents"]["claude"] = {}
+        self.conf["projects"]["p"]["enabled_profiles"].append("claude_p")
+        self.e.configure(self.conf)
+        for level in ("max", "ultra", "persistent"):
+            self.issues[0]["labels"] = ["profile:claude_p", f"reasoning:{level}"]
+            self.assertEqual(self.e.discover(), set())
+            self.assertIn("does not support reasoning level", self.job()["reason"])
 
     def test_comment_wakes_held_issue_once_and_hold_label_wins(self):
         self.run_turn({"status": "blocked", "reason": "which region?"})
@@ -290,7 +318,17 @@ class EngineTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 Engine({"projects": {"p": dict(repo="o/x", **bad)}}, self.root / "other")
         with self.assertRaisesRegex(ValueError, "reasoning must be one of"):
-            Engine({"profiles": {"x": {"reasoning": "max"}}}, self.root / "other2")
+            Engine({"profiles": {"x": {"reasoning": "extreme"}}}, self.root / "other2")
+        for level in ("max", "ultra", "persistent"):
+            with self.subTest(codex_config=level):
+                Engine({"profiles": {"x": {"adapter": "codex", "reasoning": level}}}, self.root / f"ok_p_{level}").state.db.close()
+                Engine({"agents": {"codex": {"reasoning": level}}}, self.root / f"ok_a_{level}").state.db.close()
+            for adapter in ("claude", "antigravity", "opencode", "openclaw"):
+                with self.subTest(rejected_adapter=adapter, level=level):
+                    with self.assertRaisesRegex(ValueError, "reasoning must be one of"):
+                        Engine({"profiles": {"x": {"adapter": adapter, "reasoning": level}}}, self.root / f"bad_p_{adapter}_{level}")
+                    with self.assertRaisesRegex(ValueError, "reasoning must be one of"):
+                        Engine({"agents": {adapter: {"reasoning": level}}}, self.root / f"bad_a_{adapter}_{level}")
 
     def test_instructions_setting_is_validated_without_reading_the_file(self):
         for bad in ("", "repo:", "repo:/abs/x.md", "repo:../x.md", "repo:docs/../../x.md"):

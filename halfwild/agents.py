@@ -164,12 +164,14 @@ def consultant_prompt(job):
     ])
 
 
-REASONING = ("low", "medium", "high", "xhigh")
+BASE_REASONING = ("low", "medium", "high", "xhigh")
+CODEX_REASONING = (*BASE_REASONING, "max", "ultra", "persistent")
+REASONING = CODEX_REASONING
 REASONING_SUPPORT = {
-    "codex": REASONING,
-    "claude": REASONING,
-    "opencode": REASONING,
-    "antigravity": REASONING,
+    "codex": CODEX_REASONING,
+    "claude": BASE_REASONING,
+    "opencode": BASE_REASONING,
+    "antigravity": BASE_REASONING,
     "openclaw": ("low", "medium", "high"),
 }
 FAST_SUPPORT = ("codex",)

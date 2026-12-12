@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import time
 
 
@@ -19,13 +20,24 @@ class Rejected(RuntimeError):
 
 
 def apply_overrides(config, route):
-    """A profile may replace its agent's ``args``, add ``env`` and remove
-    variables with ``unset_env``, for example a consultant profile without the
-    worker's push credentials. HalfWild passes these through; it enforces nothing."""
+    """A profile may replace its agent's ``args`` or ``timeout``, add ``env`` and
+    remove variables with ``unset_env``, for example a consultant profile without
+    the worker's push credentials or a deep-reasoning profile with a longer turn
+    deadline. HalfWild passes these through; it enforces nothing."""
     if "args" in route:
         if not isinstance(route["args"], list) or not all(isinstance(a, str) for a in route["args"]):
             raise Unavailable("profile args must be a list of strings")
         config["args"] = list(route["args"])
+    if "timeout" in route:
+        timeout = route["timeout"]
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise Unavailable("profile timeout must be a positive number")
+        config["timeout"] = timeout
     unset = route.get("unset_env", [])
     if not isinstance(unset, list) or not all(isinstance(n, str) for n in unset):
         raise Unavailable("profile unset_env must be a list of names")

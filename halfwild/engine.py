@@ -1,6 +1,7 @@
 import fcntl
 import hashlib
 import json
+import math
 import shlex
 import shutil
 import os
@@ -428,8 +429,19 @@ class Engine:
                     raise ValueError(option + " must be a list of names")
         for kind, table in (("profile", conf.get("profiles", {})), ("agent", conf.get("agents", {}))):
             for alias, entry in table.items():
-                if entry.get("reasoning") is not None and entry["reasoning"] not in agents.REASONING:
-                    raise ValueError(f"{kind} {alias}: reasoning must be one of {', '.join(agents.REASONING)}")
+                adapter = alias if kind == "agent" else entry.get("adapter")
+                allowed = agents.REASONING_SUPPORT.get(adapter, agents.REASONING)
+                if entry.get("reasoning") is not None and entry["reasoning"] not in allowed:
+                    raise ValueError(f"{kind} {alias}: reasoning must be one of {', '.join(allowed)}")
+                if "timeout" in entry:
+                    timeout = entry["timeout"]
+                    if (
+                        isinstance(timeout, bool)
+                        or not isinstance(timeout, (int, float))
+                        or not math.isfinite(timeout)
+                        or timeout <= 0
+                    ):
+                        raise ValueError(f"{kind} {alias}: timeout must be a positive number")
                 if kind == "profile":
                     try:
                         routes.apply_overrides({}, entry)

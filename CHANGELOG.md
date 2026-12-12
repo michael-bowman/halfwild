@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0
+
+### Added
+- Expanded Codex reasoning levels: the `codex` adapter now accepts `max`, `ultra` and `persistent` in addition to `low`, `medium`, `high` and `xhigh`, across profile/agent configuration, `reasoning:LEVEL` issue labels and `codex exec` / `codex exec resume` (`-c model_reasoning_effort="..."`). Other adapters (`claude`, `opencode`, `antigravity`, `openclaw`) still reject unsupported reasoning levels, and configuration validation now enforces each adapter's supported levels.
+- Per-profile `timeout` override: `[profiles.<name>]` accepts an optional positive numeric `timeout` (in seconds) that overrides `[agents.<kind>].timeout` (default `3600`) for that profile's turn deadline and stop warning without affecting other profiles on the same adapter. Invalid `timeout` values (zero, negative, non-numeric, boolean, NaN/Inf) are rejected when the configuration loads.
+
+### Documentation
+- Documented the Codex `max`, `ultra` and `persistent` reasoning levels and the per-profile `timeout` override in the README, adapter guide and example configuration.
+
 ## 0.9.0
 
 ### Added

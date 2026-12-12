@@ -21,7 +21,7 @@ max_turns = 5 # consecutive "continue" turns before the issue is held
 
 [agents.codex]
 model = "your-account-model"
-reasoning = "medium" # optional: low, medium, high or xhigh; unset uses the CLI default
+reasoning = "medium" # optional: low, medium, high, xhigh (Codex also: max, ultra, persistent); unset uses the CLI default
 command = ["codex"]
 # The agent runs in your environment. Grant it whatever access the work needs:
 args = ["--dangerously-bypass-approvals-and-sandbox"]
