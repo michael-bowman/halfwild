@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.11.0
+
+### Changed
+- A closed issue's temporary directory (`tmp/PROJECT/N`) is now removed `tmp_retention_hours` after HalfWild first sees the issue closed on the tracker (default 24; `0` removes it at once as 0.8.2 to 0.10.0 did), so an agent's leftovers can still be inspected for a day. It can be set globally or per project. Issues that are running, queued, waiting, held, handed off, cancelled or draining keep their directory, as before, and nothing is removed while a run for the issue is live. A reopened issue keeps or recreates its directory.
+- Each removal is recorded as an event and printed to standard error (the service log) with the path and the space freed; a directory that cannot be removed is reported once and retried on later ticks instead of being skipped silently.
+- Removal refuses any path that is not a plain directory exactly two levels under the tmp root; symlinks are still unlinked, never followed.
+
+### Added
+- `tmp_cleanup = false` turns temporary-directory removal off; `tmp_cleanup = "report"` logs what would be removed and its size without deleting anything.
+- Empty `tmp/PROJECT` directories of projects with no unfinished issue are removed.
+- `halfwild doctor` lists closed issues whose temporary directories are waiting for removal separately from orphans.
+
 ## 0.10.0
 
 ### Added

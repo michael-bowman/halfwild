@@ -1,5 +1,7 @@
 slots = 2
 interval = 15
+# tmp_retention_hours = 24 # remove a closed issue's temporary directory this long after HalfWild sees it closed
+# tmp_cleanup = true # false keeps them; "report" only logs what would be removed
 
 [projects.example]
 tracker = "gitlab" # or "github", or "gitea" (also Forgejo)

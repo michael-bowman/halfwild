@@ -83,11 +83,35 @@ def remove_issue_tmp(root, project, issue):
         return True
     if not path.exists():
         return False
-    if base.resolve() not in path.resolve().parents:
+    if not plain_dir(path) or base.resolve() != path.resolve().parent.parent:
         return False
-    # rmtree removes links inside the tree without following them.
-    shutil.rmtree(path, ignore_errors=True)
+    # rmtree removes links inside the tree without following them. An error
+    # propagates so the caller can log it; what is left is retried next tick.
+    shutil.rmtree(path)
     return not os.path.lexists(path)
+
+
+def tree_size(path):
+    """Bytes allocated under path, counted with lstat so no symlink is followed."""
+    total = 0
+    try:
+        total = os.lstat(path).st_blocks * 512
+    except OSError:
+        return 0
+    for top, subdirs, files in os.walk(path):
+        for name in files + subdirs:
+            try:
+                total += os.lstat(os.path.join(top, name)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def human_size(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
 
 
 def atomic(path, obj):
@@ -447,6 +471,19 @@ class Engine:
                         routes.apply_overrides({}, entry)
                     except routes.Unavailable as exc:
                         raise ValueError(f"profile {alias}: {exc}") from None
+        cleanup = conf.get("tmp_cleanup", True)
+        if not (isinstance(cleanup, bool) or cleanup == "report"):
+            raise ValueError('tmp_cleanup must be true, false or "report"')
+        for where, table in [("", conf)] + [(f"project {n}: ", p) for n, p in conf.get("projects", {}).items()]:
+            if "tmp_retention_hours" in table:
+                hours = table["tmp_retention_hours"]
+                if (
+                    isinstance(hours, bool)
+                    or not isinstance(hours, (int, float))
+                    or not math.isfinite(hours)
+                    or not 0 <= hours <= 87600
+                ):
+                    raise ValueError(where + "tmp_retention_hours must be between 0 and 87600")
         notify = conf.get("notify")
         if notify is not None and not (isinstance(notify, list) and notify and all(isinstance(x, str) for x in notify)):
             raise ValueError("notify must be a command as a list of strings")
@@ -915,10 +952,17 @@ class Engine:
                 self.discovery_errors["notify"] = message
             return False
 
+    def log(self, message):
+        """Record an event and print it to the service log."""
+        self.state.event(None, message)
+        print(message, file=sys.stderr, flush=True)
+
     def clean_workspaces(self):
-        """Remove a finished issue's temporary directory at once and its clone after the
-        project's retention period. Nothing is removed while a run for the issue is live."""
+        """Remove a finished issue's temporary directory after tmp_retention_hours and its
+        clone after the project's retention period. Nothing is removed while a run for the
+        issue is live, and only issues the tracker reports closed (phase done) qualify."""
         now = time.time()
+        mode = self.conf.get("tmp_cleanup", True)
         for j in self.state.db.execute(
             "select project,issue,closed_at from jobs where phase='done' and closed_at is not null"
         ).fetchall():
@@ -928,15 +972,9 @@ class Engine:
                 (j["project"], j["issue"]),
             ).fetchone():
                 continue
-            try:
-                if remove_issue_tmp(self.root, j["project"], j["issue"]):
-                    self.state.event(None, f"{j['project']}#{j['issue']} temporary directory removed")
-            except (OSError, ValueError) as exc:
-                key, message = f"tmp:{j['project']}#{j['issue']}", f"temporary directory kept: {type(exc).__name__}"
-                if self.discovery_errors.get(key) != message:
-                    self.state.event(None, f"{j['project']}#{j['issue']} {message}")
-                    self.discovery_errors[key] = message
             p = self.conf.get("projects", {}).get(j["project"], {})
+            if mode is not False:
+                self.clean_tmp(j, p, now, mode)
             if now - j["closed_at"] < p.get("workspace_retention_days", 7) * 86400:
                 continue
             work = self.workspace(j["project"], j["issue"])
@@ -944,3 +982,58 @@ class Engine:
                 shutil.rmtree(work, ignore_errors=True)
                 self.state.forget_session(j["project"], j["issue"])
                 self.state.event(None, f"{j['project']}#{j['issue']} workspace removed")
+        if mode is True:
+            self.prune_tmp_projects()
+
+    def clean_tmp(self, j, p, now, mode):
+        """Delete one closed issue's temporary directory once its grace period has passed."""
+        hours = p.get("tmp_retention_hours", self.conf.get("tmp_retention_hours", 24))
+        if now - j["closed_at"] < hours * 3600:
+            return
+        name = f"{j['project']}#{j['issue']}"
+        key = "tmp:" + name
+        try:
+            path = issue_tmp(self.root, j["project"], j["issue"])
+            if not os.path.lexists(path):
+                return
+            size = tree_size(path)
+            if mode == "report":
+                message = f"{name} temporary directory would be removed: {path} ({human_size(size)})"
+                if self.discovery_errors.get(key) != message:
+                    self.log(message)
+                    self.discovery_errors[key] = message
+            elif remove_issue_tmp(self.root, j["project"], j["issue"]):
+                self.log(f"{name} temporary directory removed: {path} ({human_size(size)} freed)")
+                self.discovery_errors.pop(key, None)
+            else:
+                message = f"{name} temporary directory kept: {path} is not a plain directory inside {tmp_root(self.root)}"
+                if self.discovery_errors.get(key) != message:
+                    self.log(message)
+                    self.discovery_errors[key] = message
+        except (OSError, ValueError, RuntimeError) as exc:
+            message = f"{name} temporary directory kept: {type(exc).__name__}: {str(exc)[:120]}"
+            if self.discovery_errors.get(key) != message:
+                self.log(message)
+                self.discovery_errors[key] = message
+
+    def prune_tmp_projects(self):
+        """Remove empty tmp/PROJECT directories of projects with no unfinished issue."""
+        base = tmp_root(self.root)
+        try:
+            if not plain_dir(base):
+                return
+            entries = list(base.iterdir())
+        except (OSError, RuntimeError):
+            return
+        open_projects = {
+            r["project"] for r in self.state.db.execute("select distinct project from jobs where phase!='done'")
+        }
+        for d in entries:
+            try:
+                if d.name in open_projects or d.is_symlink() or not d.is_dir() or any(d.iterdir()):
+                    continue
+                d.rmdir()
+                self.log(f"empty temporary directory removed: {d}")
+            except OSError:
+                # Not empty after all (a new issue started), or not ours to remove.
+                pass

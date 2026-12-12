@@ -12,7 +12,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from .engine import Engine, birth, tmp_root, worker
+from .engine import Engine, birth, tmp_root, tree_size, worker
 from .state import State
 from .tracker import Tracker
 
@@ -182,29 +182,29 @@ def doctor(cfg, state=None):
 
 
 def check_tmp(cfg, state):
-    """Report the size of the per-issue temporary directories and any orphans:
-    issues no longer tracked, or done but not yet cleaned up. Informational only."""
+    """Report the size of the per-issue temporary directories, closed issues' directories
+    waiting for removal, and orphans (issues no longer tracked). Informational only."""
     base = tmp_root(state.root)
     if not base.is_dir() or base.is_symlink():
         print("ok    tmp " + str(base) + ": none yet")
         return
-    live = {
-        (r["project"], str(r["issue"]))
-        for r in state.db.execute("select project,issue from jobs where phase!='done'")
-    }
-    size, dirs, orphans = 0, 0, []
+    phases = {(r["project"], str(r["issue"])): r["phase"] for r in state.db.execute("select project,issue,phase from jobs")}
+    size, dirs, orphans, closed = 0, 0, [], []
     for project in sorted(base.iterdir()):
         for d in sorted(project.iterdir()) if project.is_dir() and not project.is_symlink() else [project]:
             dirs += 1
-            if (project.name, d.name) not in live or project.name not in cfg.get("projects", {}):
+            phase = phases.get((project.name, d.name))
+            if phase is None or project.name not in cfg.get("projects", {}):
                 orphans.append(f"{project.name}#{d.name}")
-            for top, subdirs, files in os.walk(d):
-                for f in files + subdirs:
-                    try:
-                        size += os.lstat(os.path.join(top, f)).st_blocks * 512
-                    except OSError:
-                        pass
+            elif phase == "done":
+                closed.append(f"{project.name}#{d.name}")
+            size += tree_size(d)
     line = f"{base}: {size / 2**20:.0f} MiB in {dirs} issue dir(s)"
+    if closed:
+        mode = cfg.get("tmp_cleanup", True)
+        when = {True: f"removed {cfg.get('tmp_retention_hours', 24)} h after closing",
+                False: "cleanup disabled", "report": "report only"}.get(mode, "")
+        line += f"; {len(closed)} closed ({when}): {', '.join(closed[:10])}"
     if orphans:
         print(f"note  tmp {line}; {len(orphans)} orphaned: {', '.join(orphans[:10])}")
     else:

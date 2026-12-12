@@ -106,7 +106,7 @@ def prompt(job):
         "closed on the tracker.",
         "",
         "Put temporary files in $TMPDIR, this issue's own temporary directory (kept between "
-        "your turns, removed when the issue is closed), never in hard-coded /tmp paths.",
+        "your turns, removed after the issue is closed), never in hard-coded /tmp paths.",
     ]
     if job.get("instructions"):
         lines += ["", instructions_line(job["instructions"])]
