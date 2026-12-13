@@ -108,6 +108,13 @@ def prompt(job):
         "Put temporary files in $TMPDIR, this issue's own temporary directory (kept between "
         "your turns, removed after the issue is closed), never in hard-coded /tmp paths.",
     ]
+    if job.get("parallel"):
+        lines += [
+            "",
+            "Other HalfWild workers may be working on other issues of this repository at the same "
+            f"time, each in its own clone and branch. Rebase on the latest {job['base']} before you "
+            "merge, and avoid fixed ports, container names and paths outside your clone and $TMPDIR.",
+        ]
     if job.get("instructions"):
         lines += ["", instructions_line(job["instructions"])]
     if job.get("woken"):

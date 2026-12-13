@@ -1,5 +1,6 @@
 """Durable dispatch state. Only SQLite transactions allocate capacity."""
 
+import collections
 import json
 import re
 import sqlite3
@@ -34,8 +35,11 @@ def dependencies(body):
     return deps
 
 
-SCHEMA_VERSION = 6
-MAX_WAIT = 30 * 86400  # longest timed wait an agent or operator may set
+SCHEMA_VERSION = 7
+MAX_WAIT = 30 * 86400
+# Run states that own capacity: a reserved or accepted run is live, and an uncertain
+# run keeps its slot until an operator resolves it.
+LIVE = "('reserved','accepted','uncertain')"  # longest timed wait an agent or operator may set
 
 
 def iso(ts):
@@ -148,8 +152,16 @@ class State:
                    where phase in ('publishing','merging')"""
             )
             self.db.execute("update jobs set phase='handed_off' where phase='review'")
-            self.db.execute("""create unique index if not exists project_slot on runs(project)
-                             where role='worker' and state in ('reserved','accepted','uncertain')""")
+            # Up to 0.12 a partial *unique* index allowed one live worker per project.
+            # From schema 7 admission counts live workers per project inside reserve()'s
+            # immediate transaction instead (max_workers). The index keeps its name but is
+            # no longer unique: an older release's "create unique index if not exists
+            # project_slot" is then a no-op, so a downgrade still opens this database.
+            unique = {r["name"]: r["unique"] for r in self.db.execute("pragma index_list(runs)")}
+            if unique.get("project_slot"):
+                self.db.execute("drop index project_slot")
+            self.db.execute(f"""create index if not exists project_slot on runs(project)
+                             where role='worker' and state in {LIVE}""")
             self.db.execute(f"pragma user_version={SCHEMA_VERSION}")
             self.db.commit()
         except BaseException:
@@ -174,17 +186,31 @@ class State:
                 ),
             )
 
-    def reserve(self, limit, allowed, consultant_limit=1):
+    def reserve(self, limit, allowed, consultant_limit=1, max_workers=None):
+        """Reserve one run for the next admissible job, or return None.
+
+        limit caps live worker runs across all projects, consultant_limit live
+        consultant runs, and max_workers (a mapping of project to its own cap,
+        default 1) live worker runs per project. All counts are read and the run
+        inserted in one immediate transaction, so concurrent callers (another
+        controller connection, a second tick) serialize and never overshoot.
+
+        Fair order: among admissible jobs, those of projects with fewer live
+        workers come first, then priority, issue number and project name. A
+        project's next concurrent worker therefore waits until every other
+        project with admissible work runs as many."""
+        caps = max_workers or {}
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            active = {
+            running = collections.Counter(
                 r[0]
                 for r in self.db.execute(
-                    "select project from runs where role='worker' and state in ('reserved','accepted','uncertain')"
+                    f"select project from runs where role='worker' and state in {LIVE}"
                 )
-            }
+            )
+            total = sum(running.values())
             advisers = self.db.execute(
-                "select count(*) from runs where role='consultant' and state in ('reserved','accepted','uncertain')"
+                f"select count(*) from runs where role='consultant' and state in {LIVE}"
             ).fetchone()[0]
 
             def free(row):
@@ -201,11 +227,12 @@ class State:
                     return False
                 if spec.get("role") == "consultant":
                     return advisers < consultant_limit
-                return row["project"] not in active and len(active) < limit
+                return total < limit and running[row["project"]] < caps.get(row["project"], 1)
 
             rows = self.db.execute(
                 "select * from jobs where phase='queued' order by json_extract(spec,'$.priority'),issue,project"
             ).fetchall()
+            rows.sort(key=lambda r: running[r["project"]])  # stable: priority order kept
             j = next(
                 (r for r in rows if (r["project"], r["issue"]) in allowed and free(r)),
                 None,
@@ -337,7 +364,7 @@ class State:
         )
 
     def finish(self, rid, status, result):
-        """Commit result and next step together; waiting releases the partial-index slot."""
+        """Commit result and next step together; any outcome but uncertain releases the slot."""
         phases = {
             "done": "handed_off",
             "continue": "queued",

@@ -157,6 +157,53 @@ def table(rows):
     return "\n".join([render([h for h, _ in columns])] + [render(c) for c in cells])
 
 
+def live_workers(state):
+    """Live worker runs per project (reserved, accepted or uncertain)."""
+    from .state import LIVE
+
+    return dict(state.db.execute(
+        f"select project,count(*) from runs where role='worker' and state in {LIVE} group by project"
+    ).fetchall())
+
+
+def running_summary(cfg, state):
+    """One line: live workers per project against max_workers, and the global slots."""
+    live = live_workers(state)
+    projects = cfg.get("projects", {})
+    names = sorted(set(projects) | set(live))
+    if not names:
+        return "Running: none"
+    parts = [
+        f"{name} {live.get(name, 0)}" + (f"/{projects[name].get('max_workers', 1)}" if name in projects else "")
+        for name in names
+    ]
+    total = sum(live.values())
+    slots = f"/{cfg.get('slots', 2)}" if cfg else ""
+    return f"Running: {total}{slots} slots; " + ", ".join(parts)
+
+
+def check_workers(cfg, state, report):
+    """Report slots and each project's max_workers, with live counts."""
+    slots, bad = cfg.get("slots", 2), []
+    caps = {}
+    for name, project in cfg.get("projects", {}).items():
+        value = project.get("max_workers", 1)
+        if type(value) is not int or not 1 <= value <= 64:
+            bad.append(f"{name} ({value!r})")
+        caps[name] = value
+    if bad:
+        report(False, "max_workers", "must be an integer from 1 to 64: " + ", ".join(bad))
+        return
+    live = live_workers(state) if state is not None else {}
+    detail = ", ".join(
+        f"{n} {caps[n]}" + (f" ({live[n]} running)" if live.get(n) else "") for n in sorted(caps)
+    )
+    report(True, "workers", f"slots {slots}, consultant_slots {cfg.get('consultant_slots', 1)}; max_workers: {detail or 'no projects'}")
+    if caps and sum(min(c, slots) for c in caps.values()) > slots:
+        print(f"note  workers: projects may want up to {sum(caps.values())} workers together; "
+              f"slots = {slots} caps the total, and projects with fewer running go first")
+
+
 def doctor(cfg, state=None):
     """Check git, tracker access and that every configured agent CLI starts."""
     failures = 0
@@ -175,6 +222,7 @@ def doctor(cfg, state=None):
             report(False, "project " + name, f"missing setting or environment variable {exc}")
         except Exception as exc:
             report(False, "project " + name, str(exc)[:160] or type(exc).__name__)
+    check_workers(cfg, state, report)
     check_agents(cfg, report)
     check_usage(cfg, report)
     if state is not None:
@@ -460,6 +508,11 @@ def main():
         ).fetchall()
         if args.action == "status" and args.table:
             print(table([dict(x) for x in rows]))
+            try:
+                status_cfg = tomllib.loads(args.config.read_text())
+            except (OSError, ValueError):
+                status_cfg = {}
+            print(running_summary(status_cfg, s))
             for project, why in s.paused().items():
                 print(f"Paused: {project} ({why})")
         else:
