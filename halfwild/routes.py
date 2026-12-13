@@ -101,7 +101,11 @@ def definition(conf, alias, legacy=False):
     ), config
 
 
-def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted=()):
+def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted=(), usage=None):
+    """Choose the route for an issue's next turn: its selected profile, or the first
+    permitted fallback that is not held. With a ``usage`` monitor, a route whose
+    login has less allowance left than the profile's ``min_remaining_percent`` is
+    skipped like a held one (never for a pinned conversation; see ``usage.py``)."""
     profiles = conf.get("profiles", {})
     enabled = project.get("enabled_profiles", [])
     selections = [v for v in labels if v.startswith(("profile:", "agent:"))]
@@ -160,7 +164,7 @@ def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted
             reasons.append(f"{name}: missing named profile")
             continue
         try:
-            route, _ = definition(conf, name, legacy=legacy)
+            route, runtime = definition(conf, name, legacy=legacy)
         except (KeyError, Unavailable) as exc:
             reasons.append(f"{name}: unavailable configuration ({exc})")
             continue
@@ -183,7 +187,16 @@ def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted
             (route["key"], route["auth_key"], time.time()),
         ).fetchone()
         if not held:
-            return dict(route, primary=alias, legacy=legacy)
+            low = None
+            if usage is not None and not pinned and not legacy:
+                low = usage.low(conf, name, route, runtime)
+            if not low:
+                chosen = dict(route, primary=alias, legacy=legacy)
+                if reasons:
+                    chosen["note"] = "fallback: " + ", ".join(reasons)
+                return chosen
+            reasons.append(f"{name}: {low}")
+            continue
         reasons.append(
             f"{name}: {held['reason']}"
             + (

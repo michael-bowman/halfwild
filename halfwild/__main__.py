@@ -148,6 +148,7 @@ def table(rows):
         }.get(key)
         return "" if found is None else str(found)
 
+    rows = [dict(r, reason=r.get("reason") or r.get("route_note") or "") for r in rows]
     cells = [[value(r, key) for _, key in columns] for r in rows]
     for line in cells:
         line[-1] = " ".join(line[-1].split())[:70]
@@ -175,6 +176,7 @@ def doctor(cfg, state=None):
         except Exception as exc:
             report(False, "project " + name, str(exc)[:160] or type(exc).__name__)
     check_agents(cfg, report)
+    check_usage(cfg, report)
     if state is not None:
         check_tmp(cfg, state)
     print(f"{failures} problem(s) found." if failures else "All checks passed.")
@@ -209,6 +211,63 @@ def check_tmp(cfg, state):
         print(f"note  tmp {line}; {len(orphans)} orphaned: {', '.join(orphans[:10])}")
     else:
         print(f"ok    tmp {line}")
+
+
+def check_usage(cfg, report):
+    """Show each login's usage reading. A missing reading is a note: it never blocks a route."""
+    from .usage import Monitor, validate
+
+    try:
+        validate(cfg)
+    except ValueError as exc:
+        report(False, "usage settings", str(exc))
+        return
+    monitor = Monitor()
+    for name, auth in cfg.get("auth_profiles", {}).items():
+        if auth.get("usage"):
+            ok, line = monitor.summary(cfg, name)
+            print(("ok    " if ok else "note  ") + f"usage {name}: {line}")
+
+
+def usage_report(cfg, state, project=None, assume=()):
+    """Readings per login and, for one project, the route each profile would get now."""
+    from .routes import Unavailable, select
+    from .usage import Monitor, window_minutes
+
+    what_if = {}
+    for item in assume:
+        try:
+            target, pct = item.split("=", 1)
+            auth, window = target.split(":", 1)
+            window_minutes(window)
+            what_if[(auth, window)] = float(pct)
+        except ValueError:
+            raise SystemExit(f"--assume {item!r}: use AUTH:WINDOW=PERCENT, e.g. chatgpt:weekly=8") from None
+    monitor = Monitor(assume=what_if)
+    configured = [n for n, a in cfg.get("auth_profiles", {}).items() if a.get("usage")]
+    if not configured:
+        print("No auth profile has a usage source; early fallback is off.")
+    for name in configured:
+        ok, line = monitor.summary(cfg, name)
+        print(f"{name}: {line}")
+    projects = cfg.get("projects", {})
+    name = project or next(iter(projects), None)
+    if name is None:
+        return 0
+    if name not in projects:
+        raise SystemExit(f"unknown project {name}")
+    p = projects[name]
+    print(f"\nRoutes for new work in {name}" + (" (assumed usage)" if what_if else "") + ":")
+    for profile in p.get("enabled_profiles", []) or list(cfg.get("profiles", {})):
+        is_consultant = profile in p.get("consultants", [])
+        try:
+            route = select(cfg, p, [] if is_consultant else [f"profile:{profile}"], state.db,
+                           consultant=profile if is_consultant else None, usage=monitor)
+            note = route.get("note", "")
+            print(f"  {profile:<18} -> {route['route']}" + (f"  ({note})" if note else ""))
+        except (Unavailable, KeyError) as exc:
+            print(f"  {profile:<18} -> {exc}")
+    return 0
 
 
 def check_agents(cfg, report):
@@ -300,6 +359,10 @@ def main():
     sub = p.add_subparsers(dest="action", required=True)
     for x in ["serve", "tick", "doctor", "demo", "wake"]:
         sub.add_parser(x)
+    a = sub.add_parser("usage", help="show subscription usage readings and the routes they select")
+    a.add_argument("--project", help="project whose routes to show (default: the first configured)")
+    a.add_argument("--assume", action="append", default=[], metavar="AUTH:WINDOW=PERCENT",
+                   help="what-if: pretend a login has this much left, e.g. chatgpt:weekly=8 (changes nothing)")
     a = sub.add_parser("status")
     a.add_argument("--table", action="store_true", help="print a human-readable table")
     a = sub.add_parser("worker", help=argparse.SUPPRESS)
@@ -383,7 +446,8 @@ def main():
                r.agent,r.model,r.role,json_extract(a.route,'$.route') as route,
                json_extract(a.route,'$.primary') as requested_route,json_extract(a.route,'$.auth') as authentication_profile,
                r.state as execution_state,r.pid as original_worker_pid,
-               json_extract(j.spec,'$.agent') as planned_agent,json_extract(j.spec,'$.model') as planned_model
+               json_extract(j.spec,'$.agent') as planned_agent,json_extract(j.spec,'$.model') as planned_model,
+               json_extract(j.spec,'$.route_note') as route_note
                from jobs j left join runs r on r.id=j.run left join assignments a on a.run=r.id"""
         rows = s.db.execute(
             q
@@ -513,6 +577,8 @@ def main():
         return
     if args.action == "doctor":
         return doctor(cfg, s)
+    if args.action == "usage":
+        return usage_report(cfg, s, args.project, args.assume)
     serve(cfg, root, args.action == "tick", args.config)
 
 

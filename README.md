@@ -106,7 +106,32 @@ model = "claude-haiku-5-5"
 auth = "consulting-subscription"
 ```
 
-An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults; changing it on an idle issue moves the issue to that route with a fresh conversation. A profile may set `reasoning` (`low`, `medium`, `high` or `xhigh`; Codex also accepts `max`, `ultra` and `persistent`) and override its adapter's `timeout`; without `reasoning` each CLI uses its own default. Each project lists the profiles it permits. An explicitly rejected model or an exhausted subscription can fall back to the next permitted route, and other work continues. A usage limit holds that login until the reset time the CLI reports (Claude Code's `resetsAt`, for example) and is not counted against `max_turns`. Issues that have not started yet move to the fallback; an issue whose conversation is already on the held route waits for the reset and then resumes it, unless an operator moves it with `halfwild reroute`. When acceptance is uncertain, HalfWild retains the original execution for reconciliation instead of starting a second one. A fallback to a profile declared as billable API authentication requires an additional operator setting.
+An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults; changing it on an idle issue moves the issue to that route with a fresh conversation. A profile may set `reasoning` (`low`, `medium`, `high` or `xhigh`; Codex also accepts `max`, `ultra` and `persistent`) and override its adapter's `timeout`; without `reasoning` each CLI uses its own default. Each project lists the profiles it permits. An explicitly rejected model or an exhausted subscription can fall back to the next permitted route, and other work continues. A usage limit holds that login until the reset time the CLI reports (Claude Code's `resetsAt`, for example) and is not counted against `max_turns`. Issues that have not started yet move to the fallback; an issue whose conversation is already on the held route waits for the reset and then resumes it, unless an operator moves it with `halfwild reroute`. A route can also step aside *before* its subscription runs out (see [early fallback](#early-fallback)). When acceptance is uncertain, HalfWild retains the original execution for reconciliation instead of starting a second one. A fallback to a profile declared as billable API authentication requires an additional operator setting.
+
+### Early fallback
+
+HalfWild can move work off a subscription while some allowance is still left, instead of waiting for the provider to refuse a turn. Give the login a local usage source and give the profiles that should step aside a threshold:
+
+```toml
+[auth_profiles.coding-subscription.usage]
+source = "codex"            # Codex CLI's own rate-limit records in its session logs (~/.codex/sessions)
+label = "ChatGPT"           # name used in reasons
+max_age_hours = 12          # older readings count as unknown
+
+[profiles.patch]
+# ...
+min_remaining_percent = 15        # windows longer than 24 hours (weekly)
+min_remaining_percent_short = 10  # windows of 24 hours or less (5-hour); defaults to min_remaining_percent
+```
+
+While a window has less left than its threshold, route selection skips that profile like a held one and tries its fallbacks; `halfwild status --table` shows why (`fallback: patch: ChatGPT weekly allowance 8% left (< 15%)`), and if every candidate is low or held the issue waits with each reason. Thresholds can also be set on the `usage` table to apply to every profile on that login; a profile's own value wins, and `0` turns it off. Nothing changes unless a threshold is set.
+
+- `source = "codex"` reads the newest `rate_limits` record (five-hour and weekly windows) from the tails of the most recently written Codex session logs under `homes` (default `PROFILE/.codex`, or the agent's `CODEX_HOME`). It opens no login file and calls nothing; any Codex run on the account, interactive or not, refreshes it. A window whose reset time has passed since the reading counts as unused.
+- `source = "command"` runs `command` (at most every `refresh_seconds`, default 300, with `timeout`, default 60) and reads JSON such as `{"read_at": 1797126000, "windows": [{"window": "weekly", "remaining_percent": 42, "resets_at": 1797650000}]}`. `window` may be `5h`, `weekly`, `daily`, `90m`, `7d` or a number of minutes; `used_percent` may be given instead of `remaining_percent`. Use it for CLIs whose usage HalfWild cannot read from a file (for example a wrapper around `claude -p /usage` or `agy usage --json`).
+- A missing, unreadable or stale reading never holds a route back; HalfWild logs it once. When the allowance recovers, the next selection uses the primary route again.
+- New work and idle issues without a conversation pick their route at each admission. An issue whose conversation is already on a route keeps it through a short-window dip (the limit resets within hours, and a hard limit would only pause it); when a long (weekly) window is under the threshold it moves at its next turn to the route selection would choose now, with a fresh conversation, and the move is logged. If nothing better is available it carries on until the provider refuses. A running turn is never interrupted.
+
+`halfwild usage` prints each login's reading and which route every enabled profile of a project would get now; `halfwild usage --assume chatgpt:weekly=8` shows what would happen at 8% without changing anything. `halfwild doctor` shows the readings too.
 
 Consultation is optional. The service example sets `consultants = ["second", "patch"]`. A worker can ask for advice with its question, what it tried and what it observed, and follow up with the same consultant. HalfWild saves the discussion with the issue and returns the advice on the worker's next turn. `max_consultations` (default 3) and `consultation_exchanges` (default 3) bound it per issue. A waiting issue releases its slot. A consultant profile can replace its agent's `args` or drop variables with `unset_env`, so it can run without the worker's push credentials ([per-profile overrides](docs/adapters.md#per-profile-overrides)).
 

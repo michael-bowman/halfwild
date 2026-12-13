@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import agents, gitops, routes
+from . import agents, gitops, routes, usage
 from .state import State, dependencies, iso, parse_wait
 from .tracker import Failure, Tracker, identity
 
@@ -399,6 +399,7 @@ class Engine:
         self.state = State(root)
         self.root = self.state.root
         self.discovery_errors = {}
+        self.usage = usage.Monitor(log=self.log)
         self.configure(conf)
 
     def configure(self, conf):
@@ -451,6 +452,7 @@ class Engine:
                     isinstance(x, str) and x for x in value
                 ):
                     raise ValueError(option + " must be a list of names")
+        usage.validate(conf)
         for kind, table in (("profile", conf.get("profiles", {})), ("agent", conf.get("agents", {}))):
             for alias, entry in table.items():
                 adapter = alias if kind == "agent" else entry.get("adapter")
@@ -629,6 +631,9 @@ class Engine:
                     ).fetchone()
                     if pin and not pending and self.label_reroute(name, n, p, labels, json.loads(pin[0])):
                         pin = None
+                    if (pin and not pending and hold not in labels and not timed
+                            and self.usage_reroute(name, n, p, labels, json.loads(pin[0]))):
+                        pin = None
                     try:
                         route = routes.select(
                             self.conf,
@@ -653,7 +658,9 @@ class Engine:
                             if pending
                             else None,
                             pinned=json.loads(pin[0]) if pin and not pending else None,
+                            usage=self.usage,
                         )
+                        spec["route_note"] = route.pop("note", "")
                         spec.update(
                             agent=route["agent"], model=route["model"], routing=route
                         )
@@ -769,6 +776,33 @@ class Engine:
         self.state.db.execute("delete from job_routes where project=? and issue=?", (name, n))
         self.state.forget_session(name, n, "worker")
         self.state.event(None, f"{name}#{n} rerouted by label to {wanted['primary']}")
+        return True
+
+    def usage_reroute(self, name, n, project, labels, pinned):
+        """An idle issue whose conversation is on a route whose login's weekly (long-window)
+        allowance is under its threshold moves to the route selection would choose now, if
+        that is a different one. Short windows such as five hours only steer new work: they
+        reset soon, and a pinned issue that does reach the limit waits for the reset."""
+        if pinned.get("legacy") or pinned.get("route") not in self.conf.get("profiles", {}):
+            return False
+        try:
+            route, runtime = routes.definition(self.conf, pinned["route"])
+        except (routes.Unavailable, KeyError):
+            return False
+        if route["key"] != pinned.get("key"):
+            return False
+        low = self.usage.low(self.conf, pinned["route"], route, runtime, long_only=True)
+        if not low:
+            return False
+        try:
+            wanted = routes.select(self.conf, project, labels, self.state.db, usage=self.usage)
+        except (routes.Unavailable, KeyError, IndexError):
+            return False  # nothing better: keep the conversation until the provider says stop
+        if wanted["key"] == pinned.get("key"):
+            return False
+        self.state.db.execute("delete from job_routes where project=? and issue=?", (name, n))
+        self.state.forget_session(name, n, "worker")
+        self.log(f"{name}#{n} rerouted from {pinned['route']} to {wanted['route']}: {low}")
         return True
 
     def tuning(self, route, labels):

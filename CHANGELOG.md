@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.0
+
+### Added
+- Early fallback: a profile can leave its route *before* its subscription runs out. An auth profile's `usage` table names a local usage source (`source = "codex"` reads the rate-limit records Codex CLI writes into its session logs; `source = "command"` runs an operator command that prints JSON), and `min_remaining_percent` (windows longer than 24 hours, such as weekly) and `min_remaining_percent_short` (24 hours or less, such as five hours) set the thresholds, on the profile or for every profile on the login. While a window is under its threshold, route selection skips the route like a held one and tries its fallbacks, for workers and consultants alike, within the project's `enabled_profiles`; when every candidate is low or held the issue waits with each reason. Off unless a threshold is set.
+- Missing, unreadable or stale readings (older than `max_age_hours`, default 6) never hold a route back and are logged once; recovery above the threshold returns new work to the primary route automatically.
+- An idle issue whose conversation is on a route whose login is under its *long-window* threshold moves to the currently selected route at its next turn, with a fresh conversation and a logged event. Short-window dips do not move a conversation, nothing moves when no better route is available, and a running turn is never interrupted.
+- `halfwild status --table` shows why an issue runs on a fallback (`fallback: astra: ChatGPT weekly allowance 8% left (< 15%)`).
+- `halfwild usage [--project NAME] [--assume AUTH:WINDOW=PERCENT]` prints each login's reading and the route each enabled profile would get now, or under an assumed reading, without changing anything. `halfwild doctor` lists the readings.
+
 ## 0.11.0
 
 ### Changed

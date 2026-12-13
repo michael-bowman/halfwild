@@ -38,6 +38,12 @@ auth = "consulting-subscription"
 [auth_profiles.coding-subscription]
 method = "subscription"
 profile = "~/.config/halfwild/profiles/codex"
+# Optional early fallback: leave the route before the allowance runs out (README, "Early fallback").
+# [auth_profiles.coding-subscription.usage]
+# source = "codex"
+# label = "ChatGPT"
+# min_remaining_percent = 15
+# min_remaining_percent_short = 10
 
 [auth_profiles.consulting-subscription]
 method = "subscription"
