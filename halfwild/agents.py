@@ -108,6 +108,16 @@ def prompt(job):
         "Put temporary files in $TMPDIR, this issue's own temporary directory (kept between "
         "your turns, removed after the issue is closed), never in hard-coded /tmp paths.",
     ]
+    if job.get("parallel"):
+        lines += [
+            "",
+            "This is a parallel turn. Use only isolated resources, your issue branch and "
+            "$TMPDIR. Avoid shared ports, containers and writable data. Do not merge, deploy, "
+            "migrate or change shared infrastructure during this turn. If integration is needed, "
+            "remove only the halfwild:parallel label, checkpoint and report continue. Wait for "
+            "an exclusive turn to rebase, recheck CI and integrate. If you cannot remove the "
+            "label, report the blocker.",
+        ]
     if job.get("instructions"):
         lines += ["", instructions_line(job["instructions"])]
     if job.get("woken"):

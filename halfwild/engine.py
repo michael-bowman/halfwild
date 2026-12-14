@@ -186,6 +186,7 @@ def worker(root, rid):
                 history=spec.get("history", []),
                 instructions=data.get("instructions"),
                 woken=spec.get("woken", False),
+                parallel=spec.get("parallel", False),
                 deadline=deadline,
                 stop_file=str(path / "stop-requested"),
                 report=report,
@@ -432,6 +433,7 @@ class Engine:
                 ("max_consultations", 1, 10, 3),
                 ("consultation_exchanges", 1, 10, 3),
                 ("workspace_retention_days", 0, 3650, 7),
+                ("max_workers", 1, 3, 1),
             ):
                 value = p.get(option, default)
                 if type(value) is not int or not low <= value <= high:
@@ -588,6 +590,7 @@ class Engine:
                         model="",
                         woken=woken,
                         priority=priority(labels),
+                        parallel="halfwild:parallel" in labels and p.get("max_workers", 1) > 1,
                     )
                     row = self.state.db.execute(
                         "select waits from jobs where project=? and issue=?", (name, n)
@@ -935,9 +938,13 @@ class Engine:
         self.notify_pending()
         self.clean_workspaces()
         while rid := self.state.reserve(
-            self.conf.get("slots", 2), allowed, self.conf.get("consultant_slots", 1)
+            self.conf.get("slots", 2), allowed, self.conf.get("consultant_slots", 1), self.max_workers()
         ):
             self.start(rid)
+
+    def max_workers(self):
+        """Each project's cap on concurrent worker turns (max_workers, default 1)."""
+        return {name: p.get("max_workers", 1) for name, p in self.conf.get("projects", {}).items()}
 
     NOTIFY_PHASES = ("held", "uncertain", "failed", "cancelled-uncertain")
 
