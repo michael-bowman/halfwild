@@ -186,7 +186,7 @@ def worker(root, rid):
                 history=spec.get("history", []),
                 instructions=data.get("instructions"),
                 woken=spec.get("woken", False),
-                parallel=data.get("project", {}).get("max_workers", 1) > 1,
+                parallel=spec.get("parallel", False),
                 deadline=deadline,
                 stop_file=str(path / "stop-requested"),
                 report=report,
@@ -433,7 +433,7 @@ class Engine:
                 ("max_consultations", 1, 10, 3),
                 ("consultation_exchanges", 1, 10, 3),
                 ("workspace_retention_days", 0, 3650, 7),
-                ("max_workers", 1, 64, 1),
+                ("max_workers", 1, 3, 1),
             ):
                 value = p.get(option, default)
                 if type(value) is not int or not low <= value <= high:
@@ -590,6 +590,7 @@ class Engine:
                         model="",
                         woken=woken,
                         priority=priority(labels),
+                        parallel="halfwild:parallel" in labels and p.get("max_workers", 1) > 1,
                     )
                     row = self.state.db.execute(
                         "select waits from jobs where project=? and issue=?", (name, n)
@@ -874,7 +875,7 @@ class Engine:
                     spec=spec,
                     project={
                         k: p[k]
-                        for k in ("max_turns", "max_consultations", "consultation_exchanges", "max_workers")
+                        for k in ("max_turns", "max_consultations", "consultation_exchanges")
                         if k in p
                     },
                     project_name=row["project"],

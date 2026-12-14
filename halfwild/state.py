@@ -39,7 +39,7 @@ SCHEMA_VERSION = 7
 MAX_WAIT = 30 * 86400
 # Run states that own capacity: a reserved or accepted run is live, and an uncertain
 # run keeps its slot until an operator resolves it.
-LIVE = "('reserved','accepted','uncertain')"  # longest timed wait an agent or operator may set
+LIVE = "('reserved','accepted','uncertain')"
 
 
 def iso(ts):
@@ -202,12 +202,19 @@ class State:
         caps = max_workers or {}
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            running = collections.Counter(
-                r[0]
-                for r in self.db.execute(
-                    f"select project from runs where role='worker' and state in {LIVE}"
-                )
-            )
+            # A running job keeps its reservation-time spec. Neither tracker edits
+            # nor a config reload may opt a previous turn into concurrent work.
+            running = collections.Counter()
+            exclusive = set()
+            for project, state, parallel in self.db.execute(
+                f"""select r.project,r.state,json_extract(j.spec,'$.parallel')
+                    from runs r left join jobs j on j.run=r.id
+                    and j.project=r.project and j.issue=r.issue
+                    where r.role='worker' and r.state in {LIVE}"""
+            ):
+                running[project] += 1
+                if state == "uncertain" or not parallel:
+                    exclusive.add(project)
             total = sum(running.values())
             advisers = self.db.execute(
                 f"select count(*) from runs where role='consultant' and state in {LIVE}"
@@ -227,7 +234,14 @@ class State:
                     return False
                 if spec.get("role") == "consultant":
                     return advisers < consultant_limit
-                return total < limit and running[row["project"]] < caps.get(row["project"], 1)
+                project = row["project"]
+                if total >= limit or project in exclusive:
+                    return False
+                if running[project] and not spec.get("parallel"):
+                    # Let a queued exclusive turn drain this project's slots.
+                    exclusive.add(project)
+                    return False
+                return running[project] < caps.get(project, 1)
 
             rows = self.db.execute(
                 "select * from jobs where phase='queued' order by json_extract(spec,'$.priority'),issue,project"

@@ -188,11 +188,11 @@ def check_workers(cfg, state, report):
     caps = {}
     for name, project in cfg.get("projects", {}).items():
         value = project.get("max_workers", 1)
-        if type(value) is not int or not 1 <= value <= 64:
+        if type(value) is not int or not 1 <= value <= 3:
             bad.append(f"{name} ({value!r})")
         caps[name] = value
     if bad:
-        report(False, "max_workers", "must be an integer from 1 to 64: " + ", ".join(bad))
+        report(False, "max_workers", "must be an integer from 1 to 3: " + ", ".join(bad))
         return
     live = live_workers(state) if state is not None else {}
     detail = ", ".join(

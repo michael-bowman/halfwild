@@ -111,9 +111,12 @@ def prompt(job):
     if job.get("parallel"):
         lines += [
             "",
-            "Other HalfWild workers may be working on other issues of this repository at the same "
-            f"time, each in its own clone and branch. Rebase on the latest {job['base']} before you "
-            "merge, and avoid fixed ports, container names and paths outside your clone and $TMPDIR.",
+            "This is a parallel turn. Use only isolated resources, your issue branch and "
+            "$TMPDIR. Avoid shared ports, containers and writable data. Do not merge, deploy, "
+            "migrate or change shared infrastructure during this turn. If integration is needed, "
+            "remove only the halfwild:parallel label, checkpoint and report continue. Wait for "
+            "an exclusive turn to rebase, recheck CI and integrate. If you cannot remove the "
+            "label, report the blocker.",
         ]
     if job.get("instructions"):
         lines += ["", instructions_line(job["instructions"])]

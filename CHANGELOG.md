@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.0
+
+### Added
+- Opt in to concurrent independent work with the `halfwild:parallel` issue label and a project `max_workers` setting of 2 or 3. The default stays at one. Untagged turns run exclusively within their project. Projects with fewer active workers get first claim on free slots.
+- Worker assignments explain how to return to exclusive integration. Status and doctor show project capacity.
+
+### Upgrade
+- Schema 7 backs up existing state and moves project admission into the reservation transaction. See [recovery](docs/recovery.md) for rollback instructions.
+
 ## 0.12.0
 
 ### Added

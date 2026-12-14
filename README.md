@@ -53,7 +53,7 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.9.0 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.13.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -88,6 +88,27 @@ HalfWild's own token only needs to read issues and clone; give it as an environm
 A project's `instructions` setting adds one line to every assignment pointing the agent at the project's own rules. `instructions = "/srv/team/agents.md"` names a file on the host as-is. `instructions = "repo:docs/DIRECTION.md"` names a file relative to the root of the issue's repository checkout, so the rules can live and change with the code; the assignment then reads "Before starting, read the project instructions in your repository checkout: docs/DIRECTION.md". A `repo:` path must be relative, without a leading `/` or `..` segments. HalfWild only mentions the file; it never reads, fetches or checks it.
 
 Label an issue `halfwild`. A lower numeric priority such as `priority:1` (or the GitLab scoped form `priority::1`) runs first; with several priority labels the lowest number wins. Use `Depends on: #17` to wait for another issue in the same repository, `reasoning:high` to change the reasoning level for one issue and `halfwild:blocked` to hold it.
+
+### Independent work in the same project
+
+The default is one worker per project. Set `max_workers = 3` (range 1–3) in a
+project's table and add `halfwild:parallel` alongside the normal selection
+label on each independent issue. Only tagged turns can overlap each other.
+All turns still count against global `slots`. Among eligible workers,
+projects with fewer active runs go first, then priority and issue number.
+
+Good candidates include fixture tests and independent experiments. Give each
+worker separate inputs, outputs, ports and temporary resources. Each issue
+already has its own clone, branch and temporary directory. Leave merges,
+deployments, migrations and shared infrastructure work untagged. An untagged
+worker runs alone within its project. Use cross-project coordination separately
+if two repositories share a deployment target.
+
+To integrate a parallel change, remove the parallel label and report
+`--status continue` with a checkpoint. Wait for the exclusive turn before
+rebasing, checking the new head and merging. Label and limit changes affect
+future turns only. The dispatcher controls admission. It relies on workers to
+respect these instructions and cannot intercept commands they run.
 
 ## Routes and advice
 

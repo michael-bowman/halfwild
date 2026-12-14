@@ -64,6 +64,7 @@ class ReserveTests(unittest.TestCase):
         self.allowed = set()
 
     def job(self, project, n, priority=3, **spec):
+        spec.setdefault("parallel", True)
         self.allowed.add((project, n))
         self.s.observe(project, n, dict(agent="demo", model="offline", priority=priority, **spec), "")
 
@@ -95,8 +96,8 @@ class ReserveTests(unittest.TestCase):
         # A project missing from the mapping also gets the default.
         self.job("c", 1)
         self.job("c", 2)
-        self.assertEqual(len(self.reserve_all(8, {"a": 3})), 3)
-        self.assertEqual(live(self.s.db), {"a": 3, "b": 1, "c": 1})
+        self.assertEqual(len(self.reserve_all(8, {"a": 3})), 2)
+        self.assertEqual(live(self.s.db), {"a": 2, "b": 1, "c": 1})
 
     def test_global_slots_cap_the_total(self):
         for project in ("a", "b"):
@@ -112,7 +113,7 @@ class ReserveTests(unittest.TestCase):
         self.s.finish(first, "uncertain", {"reason": "worker vanished"})
         self.assertEqual(self.reserve_all(8, {"a": 2}), [])
         self.s.finish(second, "done", {"reason": "handed off"})
-        self.assertEqual(len(self.reserve_all(8, {"a": 2})), 1)
+        self.assertEqual(self.reserve_all(8, {"a": 2}), [])
 
     def test_a_busy_project_does_not_starve_the_others(self):
         # Project a has many low-numbered, urgent issues; b and c have one each.
@@ -218,7 +219,7 @@ class EngineTests(unittest.TestCase):
         self.addCleanup(self.e.state.db.close)
 
     def issue(self, project, n, body="", labels=()):
-        self.trackers[project].data[n] = (body, list(labels))
+        self.trackers[project].data[n] = (body, [*labels, "halfwild:parallel"])
 
     def running(self, project):
         return sorted(
@@ -253,6 +254,36 @@ class EngineTests(unittest.TestCase):
         self.e.tick()
         self.assertEqual(self.running("a"), [2, 3])
         self.assertEqual(self.running("b"), [1])
+
+    def test_untagged_is_exclusive_and_label_changes_wait_for_next_turn(self):
+        a = self.trackers["a"].data
+        a[1] = ("", [])
+        self.issue("a", 2)
+        self.issue("a", 3)
+        self.e.tick()
+        self.assertEqual(self.running("a"), [1])
+        self.issue("a", 1)  # cannot retroactively opt a running turn in
+        self.e.tick()
+        self.assertEqual(self.running("a"), [1])
+        self.close("a", 1)
+        self.e.tick()
+        self.assertEqual(self.running("a"), [2, 3])
+        a[2] = ("", [])
+        self.e.state.finish(self.run_of("a", 2), "continue", {"checkpoint": "integrate"})
+        self.issue("a", 4)
+        self.e.tick()
+        self.assertEqual(self.running("a"), [3])  # drain for exclusive issue 2
+        self.close("a", 3)
+        self.e.tick()
+        self.assertEqual(self.running("a"), [2])
+        self.close("a", 2)
+        self.e.tick()
+        self.assertEqual(self.running("a"), [4])
+
+    def test_cap_alone_cannot_admit_concurrent_work(self):
+        self.trackers["a"].data = {1: ("", []), 2: ("", ["parallel"])}
+        self.e.tick()
+        self.assertEqual(self.running("a"), [1])
 
     def test_dependencies_still_serialise(self):
         self.issue("a", 1)
@@ -315,7 +346,7 @@ class EngineTests(unittest.TestCase):
         # Worker 2 completed and saved its status before dying; the controller restarts.
         run2 = self.root / "runs" / owners[2]
         run2.mkdir(parents=True)
-        (run2 / "assignment.json").write_text(json.dumps({"spec": {"number": 2}, "project": {}}))
+        (run2 / "assignment.json").write_text(json.dumps({"spec": {"number": 2, "title": "issue 2", "body": ""}, "project": {}}))
         (run2 / "reply.json").write_text(json.dumps({"status": "done"}))
         sleepers[1].kill()
         sleepers[1].wait()
@@ -393,7 +424,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(dict(peak), {"a": 2, "b": 2})  # 4 slots, shared fairly
 
     def test_invalid_max_workers_is_rejected(self):
-        for bad in (0, 65, "2", True, 1.5):
+        for bad in (0, 4, 65, "2", True, 1.5):
             conf = json.loads(json.dumps(self.conf))
             conf["projects"]["a"]["max_workers"] = bad
             with self.assertRaises(ValueError, msg=bad):
@@ -454,6 +485,12 @@ class MigrationTests(unittest.TestCase):
             row = s.db.execute("select state,pid,birth from runs where id='live'").fetchone()
             self.assertEqual(tuple(row), ("accepted", 4242, "boot/1"))
             allowed = {("a", n) for n in (2, 3, 4)}
+            for _, n in allowed:
+                s.observe("a", n, dict(json.loads(spec), parallel=True), "")
+            # An older worker did not agree to run in parallel.
+            self.assertIsNone(s.reserve(4, allowed, 1, {"a": 3}))
+            s.finish("live", "done", {"reason": "handed off"})
+            self.assertIsNotNone(s.reserve(4, allowed, 1, {"a": 3}))
             self.assertIsNotNone(s.reserve(4, allowed, 1, {"a": 3}))
             self.assertIsNotNone(s.reserve(4, allowed, 1, {"a": 3}))
             self.assertIsNone(s.reserve(4, allowed, 1, {"a": 3}))
@@ -511,7 +548,7 @@ class ConcurrentWorkerProcesses(unittest.TestCase):
                 agents=dict(codex=dict(model="m", command=[sys.executable, "-c", AGENT])),
             )
             tracker = Fixture()
-            tracker.data = {1: ("", []), 2: ("", [])}
+            tracker.data = {n: ("", ["halfwild:parallel"]) for n in (1, 2)}
 
             def prepare(work, tracker, base, branch):
                 Path(work).mkdir(parents=True)
@@ -545,7 +582,7 @@ class ConcurrentWorkerProcesses(unittest.TestCase):
                 self.assertEqual(info["cwd"], str(root / "workspaces" / "a" / n))
                 self.assertEqual(assignment["branch"], f"halfwild/{n}")
                 self.assertEqual((Path(info["cwd"]) / "BRANCH").read_text(), f"halfwild/{n}")
-                self.assertIn("Rebase on the latest main", (root / "runs" / rid / "request.txt").read_text())
+                self.assertIn("Do not merge, deploy", (root / "runs" / rid / "request.txt").read_text())
             phases = dict(e.state.db.execute("select issue,phase from jobs"))
             self.assertEqual(phases, {1: "handed_off", 2: "handed_off"})
             sessions = dict(e.state.db.execute("select issue,session from agent_sessions"))
