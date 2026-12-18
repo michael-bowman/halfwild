@@ -12,6 +12,7 @@ import time
 import tomllib
 from pathlib import Path
 
+from . import limits
 from .engine import Engine, birth, tmp_root, tree_size, worker
 from .state import State
 from .tracker import Tracker
@@ -140,7 +141,7 @@ def table(rows):
     if not rows:
         return "No tracked issues."
     columns = [("PROJECT", "project"), ("ISSUE", "issue"), ("PHASE", "phase"),
-               ("ROUTE", "route"), ("MODEL", "model"), ("REASON", "reason")]
+               ("ROUTE", "route"), ("MODEL", "model"), ("LIMITS", "summary"), ("REASON", "reason")]
     def value(row, key):
         found = row.get(key) or {
             "route": row.get("agent") or row.get("planned_agent"),
@@ -148,7 +149,7 @@ def table(rows):
         }.get(key)
         return "" if found is None else str(found)
 
-    rows = [dict(r, reason=r.get("reason") or r.get("route_note") or "") for r in rows]
+    rows = [dict(r, summary=limits.summary(r), reason=r.get("reason") or r.get("route_note") or "") for r in rows]
     cells = [[value(r, key) for _, key in columns] for r in rows]
     for line in cells:
         line[-1] = " ".join(line[-1].split())[:70]
@@ -490,6 +491,8 @@ def main():
     s = State(root)
     if args.action in ("status", "explain"):
         q = """select j.project,j.issue,j.phase,j.reason,j.run,j.checkpoint,
+               j.turns as completed_turns, json_extract(j.spec,'$.limits') as limits_json,
+               json_extract(j.spec,'$.reasoning') as reasoning,
                case when j.not_before is not null then strftime('%Y-%m-%dT%H:%M:%SZ', j.not_before, 'unixepoch') end as not_before,
                r.agent,r.model,r.role,json_extract(a.route,'$.route') as route,
                json_extract(a.route,'$.primary') as requested_route,json_extract(a.route,'$.auth') as authentication_profile,
@@ -506,8 +509,9 @@ def main():
             ),
             (args.project, args.issue) if args.action == "explain" else (),
         ).fetchall()
+        rows = [s.status_limits(dict(x)) for x in rows]
         if args.action == "status" and args.table:
-            print(table([dict(x) for x in rows]))
+            print(table(rows))
             try:
                 status_cfg = tomllib.loads(args.config.read_text())
             except (OSError, ValueError):

@@ -8,6 +8,8 @@ import time
 import uuid
 from pathlib import Path
 
+from . import limits
+
 
 def dependencies(body):
     block = re.search(r"```halfwild-task\s*\n(.*?)\n```", body, re.S)
@@ -35,7 +37,7 @@ def dependencies(body):
     return deps
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 MAX_WAIT = 30 * 86400
 # Run states that own capacity: a reserved or accepted run is live, and an uncertain
 # run keeps its slot until an operator resolves it.
@@ -104,6 +106,9 @@ class State:
           PRIMARY KEY(project,issue));
         CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, project TEXT, issue INTEGER,
           agent TEXT, model TEXT, state TEXT, pid INTEGER, birth TEXT, created REAL, result TEXT);
+        CREATE TABLE IF NOT EXISTS run_clock(
+          run TEXT PRIMARY KEY, project TEXT, issue INTEGER, started REAL, ceiling REAL, seconds REAL);
+        CREATE INDEX IF NOT EXISTS issue_clock ON run_clock(project,issue);
         CREATE TABLE IF NOT EXISTS effects(run TEXT, kind TEXT, state TEXT, receipt TEXT,
           PRIMARY KEY(run,kind));
         CREATE TABLE IF NOT EXISTS backoff(project TEXT PRIMARY KEY,until REAL);
@@ -171,6 +176,65 @@ class State:
     def event(self, run, action):
         self.db.execute("insert into events values(?,?,?)", (time.time(), run, action))
 
+    def runtime(self, project, issue):
+        """Closed worker time plus any still-open turn, counted once per run."""
+        return self.db.execute(
+            """select coalesce(sum(coalesce(seconds, min(ceiling,max(0,?-started)))),0)
+               from run_clock where project=? and issue=?""", (time.time(), project, issue)
+        ).fetchone()[0]
+
+    def worker_turns(self, project, issue):
+        # A rejected launch uses time but consumes no worker turn.
+        return self.db.execute(
+            """select count(*) from run_clock c join runs r on r.id=c.run
+               where c.project=? and c.issue=? and r.state not in ('rejected','failed')""",
+            (project, issue),
+        ).fetchone()[0]
+
+    def start_clock(self, rid, ceiling):
+        # Called before the first CLI launch. A failed resume shares this clock.
+        self.db.execute(
+            """insert or ignore into run_clock(run,project,issue,started,ceiling)
+               select id,project,issue,?,? from runs where id=? and role='worker' and state='accepted'""",
+            (time.time(), ceiling, rid),
+        )
+
+    def stop_clock(self, rid, elapsed):
+        self.db.execute(
+            "update run_clock set seconds=min(ceiling,max(0,?)) where run=? and seconds is null",
+            (elapsed, rid),
+        )
+
+    def status_limits(self, row):
+        policy = row.pop("limits_json")
+        turns = row.pop("completed_turns")
+        if not policy:
+            return row
+        row["limits"] = policy = json.loads(policy)
+        used = self.runtime(row["project"], row["issue"])
+        row["active_seconds"] = round(used, 3)
+        if policy["runtime"] is not None:
+            row["runtime_remaining_seconds"] = round(max(0, policy["runtime"] - used), 3)
+        active = self.db.execute(
+            "select started,ceiling from run_clock where run=? and seconds is null", (row["run"],)
+        ).fetchone()
+        if policy["turn_scope"] == "issue":
+            turns = self.worker_turns(row["project"], row["issue"])
+        elif active:
+            turns += 1
+        elif row["phase"] == "held" and (row["reason"] or "").startswith("turn limit reached"):
+            turns = policy["turns"]
+        row["turns_remaining"] = max(0, policy["turns"] - turns)
+        if active:
+            started, ceiling = active
+            row["turn_remaining_seconds"] = round(max(0, ceiling - max(0, time.time() - started)), 3)
+            row["turn_deadline"] = iso(started + ceiling)
+            row["effective_timeout"] = ceiling
+            row["effective_warning"] = limits.warning(policy, ceiling)
+        else:
+            row["effective_timeout"], row["effective_warning"] = limits.allocation(policy, used)
+        return row
+
     def observe(self, project, issue, spec, blocked):
         with self.db:
             self.db.execute(
@@ -235,6 +299,19 @@ class State:
                 if spec.get("role") == "consultant":
                     return advisers < consultant_limit
                 project = row["project"]
+                policy = spec.get("limits")
+                if policy:
+                    used = self.runtime(project, row["issue"])
+                    timeout, _ = limits.allocation(policy, used)
+                    turns = (self.worker_turns(project, row["issue"])
+                             if policy["turn_scope"] == "issue" else row["turns"])
+                    if timeout <= 0 or turns >= policy["turns"]:
+                        reason = "active runtime exhausted" if timeout <= 0 else "turn limit reached"
+                        self.db.execute(
+                            "update jobs set phase='waiting',reason=? where project=? and issue=?",
+                            (reason, project, row["issue"]),
+                        )
+                        return False
                 if total >= limit or project in exclusive:
                     return False
                 if running[project] and not spec.get("parallel"):
@@ -399,6 +476,11 @@ class State:
                 (status, json.dumps(result), rid),
             ).rowcount
             if changed:
+                # If a launched worker vanished, its actual stopping time is
+                # unknown. Reserve the full slice once, even across recovery.
+                self.db.execute(
+                    "update run_clock set seconds=ceiling where run=? and seconds is null", (rid,)
+                )
                 assignment = self.db.execute(
                     "select route from assignments where run=?", (rid,)
                 ).fetchone()

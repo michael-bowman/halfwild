@@ -8,6 +8,19 @@ HalfWild uses its own private state directory (default `~/.local/state/halfwild`
    Within a turn, the worker is a child subreaper: anything the agent starts stays in its process tree, even if it detaches. At the deadline (`timeout`, default 3600 s) the tree is stopped and the issue is queued to resume; `stop-requested` appears in the run directory shortly before. When the CLI exits, processes it left behind get `grace` seconds (default 10), then are stopped and listed in `agent.log`. A CLI error after the turn started also resumes, unless the CLI reported a usage limit (see [Routing](#routing-and-consultation)); one before it started marks the run failed.
 4. The agent's status decides the next step (see the README). The tracker decides completion: when a tracked issue is closed it becomes `done`, whatever the agent reported. A reopened or relabelled issue is picked up again as new work.
 
+## Upgrading from 0.13
+
+Schema 8 backs up the database and adds a clock for each new worker run.
+Existing workers keep their assignments. Time spent on older versions is
+excluded. If a worker disappears after launch and its elapsed time is unknown,
+the full assigned slice counts once. Check the original run before resolving it.
+An exhausted issue cap survives a requeue. Raise the matching label or remove
+it to restore the normal defaults.
+
+Before a rollback, block issues that rely on execution labels and let active
+workers finish. Version 0.13 ignores these labels. Keep the current database
+and receipts so completed work and outstanding runs stay accounted for.
+
 ## Upgrading from 0.12
 
 Schema 7 backs up an existing database and replaces the unique project slot

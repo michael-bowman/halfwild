@@ -154,7 +154,10 @@ def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted
     ):
         raise Unavailable("route is not enabled for this project")
     candidates = [alias]
-    if not pinned and not legacy:
+    strict = "halfwild:fallback:off" in labels
+    if strict and pinned and pinned.get("primary", alias) != alias:
+        raise Unavailable("fallback disabled: pinned fallback needs reroute")
+    if not pinned and not legacy and not strict:
         candidates.extend(profiles.get(alias, {}).get("fallbacks", []))
     reasons = []
     for name in dict.fromkeys(candidates):
@@ -188,7 +191,7 @@ def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted
         ).fetchone()
         if not held:
             low = None
-            if usage is not None and not pinned and not legacy:
+            if usage is not None and (not pinned or strict) and not legacy:
                 low = usage.low(conf, name, route, runtime)
             if not low:
                 chosen = dict(route, primary=alias, legacy=legacy)
