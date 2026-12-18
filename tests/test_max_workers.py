@@ -478,7 +478,7 @@ class MigrationTests(unittest.TestCase):
             prev.close()
 
             s = State(d)
-            self.assertEqual(s.db.execute("pragma user_version").fetchone()[0], 7)
+            self.assertEqual(s.db.execute("pragma user_version").fetchone()[0], 8)
             self.assertEqual(len(list(Path(d).glob("halfwild.sqlite.bak-v6-*"))), 1)
             index = {r["name"]: r["unique"] for r in s.db.execute("pragma index_list(runs)")}
             self.assertEqual(index.get("project_slot"), 0)
@@ -500,9 +500,9 @@ class MigrationTests(unittest.TestCase):
             s.db.execute(OLD_INDEX)
             s.db.execute("pragma user_version=6")
             s.db.close()
-            # Reopening (again at 7) is idempotent and keeps the live rows.
+            # Reopening (again at 8) is idempotent and keeps the live rows.
             s = State(d)
-            self.assertEqual(s.db.execute("pragma user_version").fetchone()[0], 7)
+            self.assertEqual(s.db.execute("pragma user_version").fetchone()[0], 8)
             self.assertEqual(live(s.db, "a"), 3)
             s.db.close()
 

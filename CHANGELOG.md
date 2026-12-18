@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.14.0
+
+### Added
+- Set per-issue worker timeouts, total turns, cumulative active time, warning lead and fallback preference with tracker labels. Untagged work keeps the project and profile defaults.
+- See the effective limits, remaining turns and remaining time in status and worker assignments.
+
+### Fixed
+- Failed session resumes share the original deadline. Long CLI logs retain the initial session and final report. Checkpoint handoffs preserve the full text, including through waits and consultations.
+
+### Upgrade
+- Schema 8 backs up existing state and adds a worker clock. Accounting starts with the first worker launched on this version. See [recovery](docs/recovery.md) before downgrading.
+
 ## 0.13.0
 
 ### Added

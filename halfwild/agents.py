@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -122,6 +123,8 @@ def prompt(job):
         lines += ["", instructions_line(job["instructions"])]
     if job.get("woken"):
         lines += ["", "You were woken because the issue has new comments or edits since your last turn. Read them first."]
+    if job.get("allowance"):
+        lines += ["", job["allowance"]]
     if job.get("deadline"):
         lines += [
             "",
@@ -738,7 +741,7 @@ def run_agent(
     request_file = run_dir / "request.txt"
     request_file.write_text(request, encoding="utf-8")
     limit = cfg.get("timeout", 3600)
-    warn_at = max(0, limit - min(300, limit * 0.1))
+    warn_at = max(0, limit - cfg.get("warning", min(300, limit * 0.1)))
     with ExitStack() as stack:
         if cfg.get("exclusive_profile") is True and cfg.get("profile"):
             # Some CLIs rotate refresh tokens; one turn at a time per profile.
@@ -751,10 +754,15 @@ def run_agent(
         env = environment(cfg, strip_env, extra_env)
         become_subreaper()
         attempt = session
+        start = time.monotonic()
         while True:
+            elapsed = time.monotonic() - start
+            if elapsed >= limit:
+                return Turn(session=session, timed_out=True, survivors=[], resumed=False,
+                            reply={"status": "continue", "reason": "resume used remaining time"})
             outcome = launch(
                 kind, cfg, model, rid, work, request, request_file, run_dir, env, attempt,
-                reasoning, fast, limit, warn_at, ack, before_launch,
+                reasoning, fast, limit - elapsed, max(0, warn_at - elapsed), ack, before_launch,
             )
             if attempt and not outcome["accepted"] and outcome["code"] and not outcome["timed_out"]:
                 # The saved conversation could not be resumed; start fresh.
@@ -783,6 +791,7 @@ def run_agent(
     )
     reported = read_status(run_dir)
     if outcome["timed_out"]:
+        turn["interrupted"] = not reported
         turn["reply"] = reported or {
             "status": "continue",
             "checkpoint": f"The previous turn was stopped at its {limit}s deadline before reporting.",
@@ -792,6 +801,7 @@ def run_agent(
     if code:
         if not outcome["accepted"]:
             raise NotStarted(f"{kind} exit {code} before accepting the turn: {category(outcome)}")
+        turn["interrupted"] = not reported
         turn["reply"] = reported or {
             "status": "continue",
             "checkpoint": f"The previous turn ended with {kind} exit {code} ({category(outcome)}).",
@@ -869,12 +879,19 @@ def launch(kind, cfg, model, rid, work, request, request_file, run_dir, env, ses
             log = (run_dir / "agent.log").open("a", encoding="utf-8")
 
             def read():
-                size = 0
+                # Keep initial session metadata and the final report on long runs.
+                head_size = tail_size = 0
+                tail = deque()
                 for line in proc.stdout:
                     log.write(line)
-                    size += len(line)
-                    if size <= 4_000_000:
+                    if not tail and head_size + len(line) <= 2_000_000:
                         lines.append(line)
+                        head_size += len(line)
+                    else:
+                        tail.append(line)
+                        tail_size += len(line)
+                        while tail_size > 2_000_000 and len(tail) > 1:
+                            tail_size -= len(tail.popleft())
                     if not state["accepted"]:
                         try:
                             event = json.loads(line)
@@ -883,6 +900,7 @@ def launch(kind, cfg, model, rid, work, request, request_file, run_dir, env, ses
                         if acknowledged(event):
                             ack()
                             state["accepted"] = True
+                lines.extend(tail)
 
             reader = threading.Thread(target=read, daemon=True)
             reader.start()

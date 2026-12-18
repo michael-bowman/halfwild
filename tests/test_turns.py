@@ -89,6 +89,25 @@ class TurnTests(unittest.TestCase):
         self.assertEqual((turn["session"], turn["resumed"]), ("new", False))
         self.assertTrue((self.run_dir / "resume-failed.txt").exists())
 
+    def test_long_cli_output_preserves_session_and_terminal_report(self):
+        script = """
+import json
+print(json.dumps({'type': 'thread.started', 'thread_id': 'kept'}))
+for i in range(50):
+    print(json.dumps({'output': 'x' * 100000}))
+print(json.dumps({'item': {'type': 'agent_message', 'text': json.dumps({'status': 'done'})}}))
+"""
+        turn = self.turn(script)
+        self.assertEqual((turn["session"], turn["reply"]), ("kept", {"status": "done"}))
+
+    def test_failed_resume_and_retry_share_warning_and_deadline(self):
+        error = dict(accepted=False, code=1, timed_out=False, stderr="stale")
+        ok = dict(accepted=True, code=0, timed_out=True, survivors=[], lines=[])
+        with patch.object(agents, "launch", side_effect=[error, ok]) as launch, \
+                patch.object(agents.time, "monotonic", side_effect=[100, 100, 130]):
+            self.turn("", cfg={"timeout": 100, "warning": 20}, session="old")
+        self.assertEqual([c.args[12:14] for c in launch.call_args_list], [(100, 80), (70, 50)])
+
     def test_report_file_wins_over_final_message(self):
         script = ("import json,os,pathlib\n"
                   "pathlib.Path(os.environ['HALFWILD_RUN_DIR'],'status.json').write_text(json.dumps({'status':'blocked','reason':'need prod'}))\n"

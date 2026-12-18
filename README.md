@@ -53,7 +53,7 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.13.0 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.14.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -109,6 +109,37 @@ To integrate a parallel change, remove the parallel label and report
 rebasing, checking the new head and merging. Label and limit changes affect
 future turns only. The dispatcher controls admission. It relies on workers to
 respect these instructions and cannot intercept commands they run.
+
+### Per-issue execution limits
+
+For a long investigation, combine `profile:deep` (an enabled profile) with any of these labels.
+Leave a label off to keep the normal project and profile settings. A running worker
+keeps its assignment. Changes apply at the next admission.
+
+| Label | Effect |
+|---|---|
+| `halfwild:timeout:8h` | Give each worker turn up to eight hours, including any retry after a failed resume. |
+| `halfwild:turns:3` | Allow three worker turns in total, including turns ending in a wait or a request for advice. Without this label, `max_turns` still limits consecutive turns. |
+| `halfwild:runtime:24h` | Cap total active worker time for this issue. Queuing, repository preparation, timed waits and consultant time are excluded. The last turn can be shorter. |
+| `halfwild:warning:15m` | Ask for a checkpoint fifteen minutes before the deadline. The normal lead is the smaller of five minutes and 10% of the turn. A shortened turn that cannot fit the lead uses 10% of the remaining time. |
+| `halfwild:fallback:off` | Wait for the selected profile when unavailable or below a usage threshold. Use `on` or remove the label to restore configured fallback rules. |
+
+Use one label per setting, 1–50 turns, and positive whole durations up to 30 days
+with a single lowercase unit (`s`, `m`, `h` or `d`). The warning must be shorter
+than the configured turn timeout. Invalid values, conflicting selections and a
+reasoning override that would downgrade a persistent profile leave the issue
+waiting with a reason. Choose the persistent profile on its own. No label grants
+access to another login, bypasses a hold or changes parallel admission.
+
+HalfWild measures worker launches from version 0.14 onward, even before a cap
+is added. A rejected launch uses its elapsed time and leaves the turn count
+unchanged. An unresolved launch reserves its time slice. Restarting, waiting,
+reopening or requeuing preserves this history. Raise or remove an exhausted
+label to allow more work. A completed issue still needs to close on the tracker.
+
+`halfwild status --table` shows the effective timeout, unstarted turns, live time
+left, remaining active time when capped, warning lead and any fallback opt-out.
+Use `halfwild explain PROJECT ISSUE` for the deadline, seconds and resolved policy.
 
 ## Routes and advice
 

@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import agents, gitops, routes, usage
+from . import agents, gitops, limits as execution, routes, usage
 from .state import State, dependencies, iso, parse_wait
 from .tracker import Failure, Tracker, identity
 
@@ -154,9 +154,13 @@ def worker(root, rid):
         return
     s.event(rid, "worker accepted")
     launched = False
+    clock = None
 
     def before_launch():
-        nonlocal launched
+        nonlocal launched, clock
+        if clock is None and spec.get("role") != "consultant":
+            clock = time.monotonic()
+            s.start_clock(rid, limit)
         atomic(path / "agent-launch.json", {"at": time.time()})
         launched = True
 
@@ -171,7 +175,7 @@ def worker(root, rid):
         else:
             cfg = data["agent_config"]
             limit = cfg.get("timeout", 3600)
-            deadline = time.strftime("%H:%M UTC", time.gmtime(time.time() + limit))
+            deadline = iso(time.time() + limit)
             report = " ".join(shlex.quote(x) for x in (sys.executable, "-m", "halfwild", "report"))
             job = dict(
                 number=spec["number"],
@@ -188,6 +192,7 @@ def worker(root, rid):
                 woken=spec.get("woken", False),
                 parallel=spec.get("parallel", False),
                 deadline=deadline,
+                allowance=data.get("allowance"),
                 stop_file=str(path / "stop-requested"),
                 report=report,
             )
@@ -202,34 +207,41 @@ def worker(root, rid):
             def ack():
                 atomic(path / "agent-accepted.json", {"at": time.time(), "kind": spec["agent"]})
 
-            turn = agents.run_agent(
-                spec["agent"],
-                cfg,
-                spec["model"],
-                rid,
-                Path(data["workspace"]),
-                request,
-                ack,
-                before_launch,
-                run_dir=path,
-                session=session,
-                reasoning=spec.get("reasoning"),
-                fast=spec.get("fast", False),
-                strip_env=data.get("strip_env", []),
-                extra_env={
-                    "HALFWILD_RUN": rid,
-                    "HALFWILD_RUN_DIR": str(path),
-                    "HALFWILD_ROOT": str(s.root),
-                    "HALFWILD_PROJECT": project,
-                    "HALFWILD_ISSUE": str(issue),
-                    "TMPDIR": scratch,
-                    "TMP": scratch,
-                    "TEMP": scratch,
-                },
-            )
+            try:
+                turn = agents.run_agent(
+                    spec["agent"],
+                    cfg,
+                    spec["model"],
+                    rid,
+                    Path(data["workspace"]),
+                    request,
+                    ack,
+                    before_launch,
+                    run_dir=path,
+                    session=session,
+                    reasoning=spec.get("reasoning"),
+                    fast=spec.get("fast", False),
+                    strip_env=data.get("strip_env", []),
+                    extra_env={
+                        "HALFWILD_RUN": rid,
+                        "HALFWILD_RUN_DIR": str(path),
+                        "HALFWILD_ROOT": str(s.root),
+                        "HALFWILD_PROJECT": project,
+                        "HALFWILD_ISSUE": str(issue),
+                        "TMPDIR": scratch,
+                        "TMP": scratch,
+                        "TEMP": scratch,
+                    },
+                )
+            finally:
+                if clock is not None:
+                    s.stop_clock(rid, time.monotonic() - clock)
             if turn.get("session"):
                 s.save_session(project, issue, role, route, turn["session"])
             reply = turn["reply"]
+            if turn.get("interrupted") and data.get("checkpoint"):
+                # Retain the last real checkpoint if the worker died before reporting.
+                reply["checkpoint"] += "\n" + data["checkpoint"]
         atomic(path / "reply.json", reply)
     except agents.InvalidReply as exc:
         consultant = data.get("spec", {}).get("role") == "consultant"
@@ -268,10 +280,15 @@ def finish_reply(s, rid, data, reply):
     spec = data["spec"]
     consultant = spec.get("role") == "consultant"
 
+    reply_checkpoint = str(reply.get("checkpoint") or "") if isinstance(reply, dict) else ""
+
     def fin(status, result):
         if not consultant:
+            if reply_checkpoint:
+                result.setdefault("checkpoint", reply_checkpoint)
             result.setdefault("seen", seen_hash(spec))
         s.finish(rid, status, result)
+
     if not isinstance(reply, dict):
         fin("advice_missing" if consultant else "held", {"reason": "agent status must be an object"})
         return
@@ -283,6 +300,7 @@ def finish_reply(s, rid, data, reply):
             return
         fin("advised", {"level": len(history), "advice": advice})
         return
+    policy = spec.get("limits", {})
     if "consult" in reply:
         question = reply["consult"]
         ladder = spec.get("ladder", [])
@@ -329,7 +347,7 @@ def finish_reply(s, rid, data, reply):
                 "held",
                 {
                     "reason": "agent waited again on dependencies already closed",
-                    "checkpoint": data.get("checkpoint", ""),
+                    "checkpoint": reply_checkpoint or data.get("checkpoint", ""),
                 },
             )
             return
@@ -338,12 +356,12 @@ def finish_reply(s, rid, data, reply):
             dict(
                 depends_on=deps,
                 reason="agent waiting on " + str(deps),
-                checkpoint=str(reply.get("reason", ""))[:1000],
+                checkpoint=reply_checkpoint or str(reply.get("reason", "")),
             ),
         )
         return
     status = reply.get("status")
-    checkpoint = str(reply.get("checkpoint") or "")[:4000]
+    checkpoint = reply_checkpoint
     if status == "done":
         fin(
             "done",
@@ -362,10 +380,18 @@ def finish_reply(s, rid, data, reply):
         fin("wait", {"reason": f"timed wait until {iso(until)}: {why}", "checkpoint": checkpoint,
                      "not_before": until})
     elif status == "continue":
-        limit = data.get("project", {}).get("max_turns", 5)
+        limit = policy.get("turns", data.get("project", {}).get("max_turns", 5))
+        if policy.get("runtime") is not None:
+            if s.runtime(data["project_name"], spec["number"]) >= policy["runtime"]:
+                fin("held", {"reason": "active runtime exhausted. Raise or remove the runtime label"})
+                return
         row = s.db.execute("select turns from jobs where run=?", (rid,)).fetchone()
         turns = (row[0] if row else 0) + 1
-        if turns >= limit:
+        if policy.get("turn_scope") == "issue":
+            turns = s.worker_turns(data["project_name"], spec["number"])
+        if turns >= limit and policy.get("turn_scope") == "issue":
+            fin("held", {"reason": "turn limit reached. Raise or remove the turns label"})
+        elif turns >= limit:
             fin(
                 "held",
                 {"reason": f"turn limit reached ({turns} consecutive turns); requeue to continue", "checkpoint": checkpoint},
@@ -541,7 +567,7 @@ class Engine:
                     n = issue["number"]
                     seen.add(n)
                     current = self.state.db.execute(
-                        "select phase,turn_ended,seen,not_before,reason from jobs where project=? and issue=?", (name, n)
+                        "select phase,turn_ended,seen,not_before,reason,spec from jobs where project=? and issue=?", (name, n)
                     ).fetchone()
                     labels = issue["labels"]
                     hold = p.get("hold_label", "halfwild:blocked")
@@ -553,7 +579,14 @@ class Engine:
                             (name, n),
                         )
                     elif current and current["phase"] in ("held", "handed_off"):
-                        if hold in labels or not self.has_activity(tracker, issue, current):
+                        changed_cap = False
+                        if current["phase"] == "held" and (current["reason"] or "").startswith(
+                            ("active runtime exhausted.", "turn limit reached.")
+                        ):
+                            old = json.loads(current["spec"]).get("labels", [])
+                            changed_cap = any(label.startswith(("halfwild:turns:", "halfwild:runtime:"))
+                                              for label in set(labels) ^ set(old))
+                        if hold in labels or not (changed_cap or self.has_activity(tracker, issue, current)):
                             continue
                         woken = True
                         self.state.db.execute(
@@ -578,10 +611,7 @@ class Engine:
                             self.state.event(None, f"{name}#{n} woken early from a timed wait by new issue activity")
                         else:
                             timed = current["reason"] or f"timed wait until {iso(current['not_before'])}"
-                    previous = self.state.db.execute(
-                        "select spec from jobs where project=? and issue=?", (name, n)
-                    ).fetchone()
-                    if not woken and previous and json.loads(previous[0] or "{}").get("woken"):
+                    if not woken and current and json.loads(current["spec"] or "{}").get("woken"):
                         woken = True  # still waiting to run the wake turn
                     reason = ""
                     spec = dict(
@@ -632,12 +662,14 @@ class Engine:
                         "select route from job_routes where project=? and issue=?",
                         (name, n),
                     ).fetchone()
-                    if pin and not pending and self.label_reroute(name, n, p, labels, json.loads(pin[0])):
-                        pin = None
-                    if (pin and not pending and hold not in labels and not timed
-                            and self.usage_reroute(name, n, p, labels, json.loads(pin[0]))):
-                        pin = None
                     try:
+                        overrides = execution.parse(labels)
+                        if pin and not pending and not timed and hold not in labels:
+                            pinned = json.loads(pin[0])
+                            if self.label_reroute(name, n, p, labels, pinned) or self.usage_reroute(
+                                name, n, p, labels, pinned
+                            ):
+                                pin = None
                         route = routes.select(
                             self.conf,
                             p,
@@ -669,6 +701,16 @@ class Engine:
                         )
                         spec["reasoning"], spec["fast"] = self.tuning(route, labels)
                         agents.check_settings(route["agent"], spec["reasoning"], spec["fast"])
+                        if not pending:
+                            if route.get("reasoning") == "persistent" and spec["reasoning"] != "persistent":
+                                raise ValueError("persistent profile conflicts with reasoning label")
+                            config = routes.definition(self.conf, route["route"], route.get("legacy", False))[1]
+                            spec["limits"] = execution.resolve(overrides, p, config)
+                            runtime = spec["limits"]["runtime"]
+                            if runtime is not None and self.state.runtime(name, n) >= runtime:
+                                reason = "active runtime exhausted. Raise or remove the runtime label"
+                            elif ("turns" in overrides and self.state.worker_turns(name, n) >= overrides["turns"]):
+                                reason = "turn limit reached. Raise or remove the turns label"
                     except (routes.Unavailable, KeyError, IndexError, ValueError) as exc:
                         reason = str(exc)
                     if hold in labels:
@@ -768,14 +810,24 @@ class Engine:
 
     def label_reroute(self, name, n, project, labels, pinned):
         """An idle issue whose profile label now names another route is rerouted."""
-        if not any(v.startswith(("profile:", "agent:")) for v in labels):
+        strict = "halfwild:fallback:off" in labels
+        if not strict and not any(v.startswith(("profile:", "agent:")) for v in labels):
             return False
         try:
             wanted = routes.select(self.conf, project, labels, self.state.db)
         except (routes.Unavailable, KeyError, IndexError):
+            if strict:
+                raise
             return False
         if wanted["primary"] == pinned.get("primary"):
-            return False
+            if not strict or pinned.get("route") == wanted["primary"]:
+                return False
+        reasoning, fast = self.tuning(wanted, labels)
+        agents.check_settings(wanted["agent"], reasoning, fast)
+        if wanted.get("reasoning") == "persistent" and reasoning != "persistent":
+            raise ValueError("persistent profile conflicts with reasoning label")
+        config = routes.definition(self.conf, wanted["route"], wanted.get("legacy", False))[1]
+        execution.resolve(execution.parse(labels), project, config)
         self.state.db.execute("delete from job_routes where project=? and issue=?", (name, n))
         self.state.forget_session(name, n, "worker")
         self.state.event(None, f"{name}#{n} rerouted by label to {wanted['primary']}")
@@ -869,6 +921,24 @@ class Engine:
                 work.mkdir(parents=True, exist_ok=True)
             else:
                 gitops.prepare(work, Tracker(p), base, branch)
+            cfg = routes.definition(
+                self.conf, spec.get("routing", {}).get("route", spec["agent"]),
+                legacy=spec.get("routing", {}).get("legacy", False),
+            )[1].copy()
+            policy = spec.get("limits")
+            allowance = ""
+            if policy:
+                used = self.state.runtime(row["project"], row["issue"])
+                cfg["timeout"], cfg["warning"] = execution.allocation(policy, used)
+                turns = (self.state.worker_turns(row["project"], row["issue"])
+                         if policy["turn_scope"] == "issue" else row["turns"])
+                allowance = (f"Worker turn {turns + 1} of {policy['turns']} ({policy['turn_scope']}). "
+                             f"Checkpoint warning {execution.duration(cfg['warning'])} before the deadline.")
+                if policy["runtime"] is not None:
+                    allowance += f" Active worker time remaining across turns: {execution.duration(policy['runtime'] - used)}."
+                if cfg["timeout"] <= 0:
+                    self.state.finish(rid, "held", {"reason": "active runtime exhausted"})
+                    return
             atomic(
                 path / "assignment.json",
                 dict(
@@ -885,11 +955,8 @@ class Engine:
                     workspace=str(work),
                     instructions=p.get("instructions"),
                     strip_env=[] if p.get("share_token") else [p["token_env"]] if p.get("token_env") else [],
-                    agent_config=routes.definition(
-                        self.conf,
-                        spec.get("routing", {}).get("route", spec["agent"]),
-                        legacy=spec.get("routing", {}).get("legacy", False),
-                    )[1],
+                    agent_config=cfg,
+                    allowance=allowance,
                     demo=demo,
                     checkpoint=row["checkpoint"],
                 ),
