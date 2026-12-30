@@ -4,7 +4,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-HalfWild consumes issues from GitHub, GitLab or Gitea (including Forgejo and Codeberg) and dispatches them to coding agents while keeping track of each issue's turns, dependencies, holds and timed waits, which agent, model and login it runs on, and when each login's usage limit resets. It resumes each issue in its own clone and conversation, moves new work to a fallback route when a model is rejected or a subscription runs out, and keeps all of this in SQLite so a restart never loses or repeats a turn.
+HalfWild consumes issues from GitHub, GitLab or Gitea (including Forgejo and Codeberg) and dispatches them to coding agents while keeping track of each issue's turns, dependencies, holds and timed waits, which agent, model and login it runs on, and when each login's usage limit resets. It keeps a clone and checkpoint for each issue. If a subscription runs out, another permitted worker can pick up the same work. SQLite records the assignment and progress across restarts.
 
 For example, Claude Code can work on a GitHub client while Codex CLI works on a GitLab service. HalfWild is the traffic coordinator: it decides what runs where and when. The agent does the work, with whatever tools and access its operator gave it, and closes the issue when it is done. Independent issues proceed while another waits on a dependency, a person or a usage limit.
 
@@ -53,7 +53,7 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.14.0 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.15.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -158,7 +158,27 @@ model = "claude-haiku-5-5"
 auth = "consulting-subscription"
 ```
 
-An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults; changing it on an idle issue moves the issue to that route with a fresh conversation. A profile may set `reasoning` (`low`, `medium`, `high` or `xhigh`; Codex also accepts `max`, `ultra` and `persistent`) and override its adapter's `timeout`; without `reasoning` each CLI uses its own default. Each project lists the profiles it permits. An explicitly rejected model or an exhausted subscription can fall back to the next permitted route, and other work continues. A usage limit holds that login until the reset time the CLI reports (Claude Code's `resetsAt`, for example) and is not counted against `max_turns`. Issues that have not started yet move to the fallback; an issue whose conversation is already on the held route waits for the reset and then resumes it, unless an operator moves it with `halfwild reroute`. A route can also step aside *before* its subscription runs out (see [early fallback](#early-fallback)). When acceptance is uncertain, HalfWild retains the original execution for reconciliation instead of starting a second one. A fallback to a profile declared as billable API authentication requires an additional operator setting.
+An issue label such as `profile:patch` takes precedence over the project and dispatcher defaults; changing it on an idle issue moves the issue to that route with a fresh conversation. A profile may set `reasoning` (`low`, `medium`, `high` or `xhigh`; Codex also accepts `max`, `ultra` and `persistent`) and override its adapter's `timeout`; without `reasoning` each CLI uses its own default. Each project lists the profiles it permits. A route can step aside before its allowance runs out (see [early fallback](#early-fallback)).
+
+### When a subscription runs out
+
+A provider usage rejection holds the affected model or login until its reset.
+The rejection consumes no worker turn. New work can use the next configured
+fallback immediately. For work already in progress, the next eligible turn
+depends on how long the wait would be.
+
+- **30 minutes or less.** Wait and resume the same conversation. A missing reset
+  time uses the usual five-minute retry.
+- **More than 30 minutes.** Try the issue's permitted subscription routes in
+  order. Skip profiles sharing an exhausted login. With no available alternative,
+  retain the conversation and wait. Use `halfwild:fallback:off` to require the
+  selected profile.
+
+A switch starts a fresh conversation with the existing checkout, checkpoint
+and remaining limits. The new route stays assigned when the original recovers.
+Keep enough detail in each checkpoint for another agent to continue. A running
+or uncertain turn is never replaced. Timed waits and dependencies still apply.
+See [recovery](docs/recovery.md#routing-and-consultation) for details.
 
 ### Early fallback
 
@@ -181,7 +201,7 @@ While a window has less left than its threshold, route selection skips that prof
 - `source = "codex"` reads the newest `rate_limits` record (five-hour and weekly windows) from the tails of the most recently written Codex session logs under `homes` (default `PROFILE/.codex`, or the agent's `CODEX_HOME`). It opens no login file and calls nothing; any Codex run on the account, interactive or not, refreshes it. A window whose reset time has passed since the reading counts as unused.
 - `source = "command"` runs `command` (at most every `refresh_seconds`, default 300, with `timeout`, default 60) and reads JSON such as `{"read_at": 1797126000, "windows": [{"window": "weekly", "remaining_percent": 42, "resets_at": 1797650000}]}`. `window` may be `5h`, `weekly`, `daily`, `90m`, `7d` or a number of minutes; `used_percent` may be given instead of `remaining_percent`. Use it for CLIs whose usage HalfWild cannot read from a file (for example a wrapper around `claude -p /usage` or `agy usage --json`).
 - A missing, unreadable or stale reading never holds a route back; HalfWild logs it once. When the allowance recovers, the next selection uses the primary route again.
-- New work and idle issues without a conversation pick their route at each admission. An issue whose conversation is already on a route keeps it through a short-window dip (the limit resets within hours, and a hard limit would only pause it); when a long (weekly) window is under the threshold it moves at its next turn to the route selection would choose now, with a fresh conversation, and the move is logged. If nothing better is available it carries on until the provider refuses. A running turn is never interrupted.
+- New work and idle issues without a conversation pick their route at each admission. An issue whose conversation is already on a route keeps it through a short-window dip; when a long (weekly) window is under the threshold it moves at its next turn to the route selection would choose now, with a fresh conversation, and the move is logged. If nothing better is available it carries on until the provider refuses. A running turn is never interrupted.
 
 `halfwild usage` prints each login's reading and which route every enabled profile of a project would get now; `halfwild usage --assume chatgpt:weekly=8` shows what would happen at 8% without changing anything. `halfwild doctor` shows the readings too.
 

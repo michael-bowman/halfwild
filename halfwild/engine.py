@@ -610,7 +610,9 @@ class Engine:
                             )
                             self.state.event(None, f"{name}#{n} woken early from a timed wait by new issue activity")
                         else:
-                            timed = current["reason"] or f"timed wait until {iso(current['not_before'])}"
+                            timed = current["reason"] or ""
+                            if not timed.startswith("timed wait until"):
+                                timed = f"timed wait until {iso(current['not_before'])}"
                     if not woken and current and json.loads(current["spec"] or "{}").get("woken"):
                         woken = True  # still waiting to run the wake turn
                     reason = ""
@@ -664,12 +666,9 @@ class Engine:
                     ).fetchone()
                     try:
                         overrides = execution.parse(labels)
-                        if pin and not pending and not timed and hold not in labels:
-                            pinned = json.loads(pin[0])
-                            if self.label_reroute(name, n, p, labels, pinned) or self.usage_reroute(
-                                name, n, p, labels, pinned
-                            ):
-                                pin = None
+                        resume = bool(pin and not pending and not timed and hold not in labels)
+                        if resume and self.label_reroute(name, n, p, labels, json.loads(pin[0])):
+                            pin = None
                         route = routes.select(
                             self.conf,
                             p,
@@ -693,8 +692,12 @@ class Engine:
                             if pending
                             else None,
                             pinned=json.loads(pin[0]) if pin and not pending else None,
+                            resume=resume,
                             usage=self.usage,
                         )
+                        if handoff := route.pop("handoff", None):
+                            previous, why = handoff
+                            spec["handoff"] = f"{name}#{n} rerouted from {previous} to {route['route']}: {why}"
                         spec["route_note"] = route.pop("note", "")
                         spec.update(
                             agent=route["agent"], model=route["model"], routing=route
@@ -715,7 +718,7 @@ class Engine:
                         reason = str(exc)
                     if hold in labels:
                         reason = "tracker hold"
-                    if not reason and timed:
+                    elif timed and (not reason or reason.startswith("waiting for route:")):
                         reason = timed
                     if not reason:
                         try:
@@ -833,33 +836,6 @@ class Engine:
         self.state.event(None, f"{name}#{n} rerouted by label to {wanted['primary']}")
         return True
 
-    def usage_reroute(self, name, n, project, labels, pinned):
-        """An idle issue whose conversation is on a route whose login's weekly (long-window)
-        allowance is under its threshold moves to the route selection would choose now, if
-        that is a different one. Short windows such as five hours only steer new work: they
-        reset soon, and a pinned issue that does reach the limit waits for the reset."""
-        if pinned.get("legacy") or pinned.get("route") not in self.conf.get("profiles", {}):
-            return False
-        try:
-            route, runtime = routes.definition(self.conf, pinned["route"])
-        except (routes.Unavailable, KeyError):
-            return False
-        if route["key"] != pinned.get("key"):
-            return False
-        low = self.usage.low(self.conf, pinned["route"], route, runtime, long_only=True)
-        if not low:
-            return False
-        try:
-            wanted = routes.select(self.conf, project, labels, self.state.db, usage=self.usage)
-        except (routes.Unavailable, KeyError, IndexError):
-            return False  # nothing better: keep the conversation until the provider says stop
-        if wanted["key"] == pinned.get("key"):
-            return False
-        self.state.db.execute("delete from job_routes where project=? and issue=?", (name, n))
-        self.state.forget_session(name, n, "worker")
-        self.log(f"{name}#{n} rerouted from {pinned['route']} to {wanted['route']}: {low}")
-        return True
-
     def tuning(self, route, labels):
         reasoning = route.get("reasoning")
         fast = bool(route.get("fast", False))
@@ -909,6 +885,8 @@ class Engine:
     def start(self, rid):
         row = self.state.db.execute("select * from jobs where run=?", (rid,)).fetchone()
         spec = json.loads(row["spec"])
+        if spec.get("handoff"):
+            print(spec["handoff"], file=sys.stderr, flush=True)
         p = self.conf["projects"][row["project"]]
         path = self.root / "runs" / rid
         base = p.get("base", "main")
