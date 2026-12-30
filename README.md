@@ -53,14 +53,14 @@ New comments or description edits wake a held or handed-off issue for another tu
 On Linux with Git and Python 3.11 or later installed, run
 
 ```sh
-git clone --branch v0.15.0 --depth 1 https://github.com/michael-bowman/halfwild.git
+git clone --branch v0.16.0 --depth 1 https://github.com/michael-bowman/halfwild.git
 cd halfwild
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
 halfwild demo
 ```
 
-HalfWild has no third-party dependencies. `pipx install .` or `pip install .` from the checkout also provides the `halfwild` command.
+The core uses the Python standard library. Optional frozen computations require Bubblewrap. `pipx install .` or `pip install .` from the checkout also provides the `halfwild` command.
 
 The demo starts a worker, kills the dispatcher after the worker accepts the job and restarts the dispatcher on its saved state. A final `PASS` confirms that the original worker finished and the issue was handed off exactly once. It runs without accounts or model credentials.
 
@@ -91,7 +91,12 @@ Label an issue `halfwild`. A lower numeric priority such as `priority:1` (or the
 
 ### Independent work in the same project
 
-The default is one worker per project. Set `max_workers = 3` (range 1–3) in a
+The default is one worker per project. For projects using
+`staged_dispatch = true`, follow [staged dispatch](docs/staged-dispatch.md)
+for release turns, measurements, lanes and optional frozen computation.
+The rules below describe the default scheduler.
+
+Set `max_workers = 3` (range 1–3) in a
 project's table and add `halfwild:parallel` alongside the normal selection
 label on each independent issue. Only tagged turns can overlap each other.
 All turns still count against global `slots`. Among eligible workers,

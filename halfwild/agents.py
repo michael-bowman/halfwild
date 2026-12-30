@@ -109,7 +109,36 @@ def prompt(job):
         "Put temporary files in $TMPDIR, this issue's own temporary directory (kept between "
         "your turns, removed after the issue is closed), never in hard-coded /tmp paths.",
     ]
-    if job.get("parallel"):
+    if job.get("stage"):
+        stage = job["stage"]
+        lines += ["", f"Reserved stage: {stage}. Lane: {job.get('lane') or 'flexible'}."]
+        if job.get("measurement"):
+            lines.append("Timed measurement waits ignore routine comments and edits. Read the latest "
+                         "scope and comments on resume. Holds still apply. Owner blocks still wake on replies.")
+        if job.get("parallel"):
+            lines += [
+                "Use only isolated resources, your issue branch, saved evidence and private scratch. "
+                "No merge, deployment, registry edit, migration or other shared change. "
+                "For routine integration, finish review and branch CI, replace halfwild:parallel "
+                "and halfwild:verify with halfwild:release and checkpoint with continue. "
+                "For migration, infrastructure or recovery clear all stage labels for a fully "
+                "exclusive turn. Relabeling never changes this turn's access."
+            ]
+            if stage == "verify":
+                lines.append("Check the saved release and sample interval. Separate restarts and "
+                             "warmup. Do not change live state.")
+        else:
+            if stage == "release":
+                lines.append("Routine integration only. A confined offline calculation may run alongside. "
+                             "If migration, infrastructure work or recovery is needed, remove the release "
+                             "label and checkpoint for a fully exclusive turn before proceeding.")
+            lines.append("Protect the current revision. Check review, exact-head CI and main CI, "
+                         "coordinate compatible ready changes and verify immediate live health. "
+                         "For follow-up on saved evidence replace the stage labels with "
+                         "halfwild:parallel and halfwild:verify, add halfwild:measurement for "
+                         "a timed sample, record the baseline, revision and next step, and checkpoint. "
+                         "Do not occupy a slot waiting for samples or leave a live operation unresolved.")
+    elif job.get("parallel"):
         lines += [
             "",
             "This is a parallel turn. Use only isolated resources, your issue branch and "

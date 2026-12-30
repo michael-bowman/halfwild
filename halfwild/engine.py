@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import agents, gitops, limits as execution, routes, usage
+from . import agents, gitops, limits as execution, routes, usage, stages, snapshot
 from .state import State, dependencies, iso, parse_wait
 from .tracker import Failure, Tracker, identity
 
@@ -168,7 +168,20 @@ def worker(root, rid):
     try:
         data = json.loads((path / "assignment.json").read_text())
         spec = data["spec"]
-        if data.get("demo"):
+        if spec.get("stage") == "snapshot":
+            limit = data["limit"]
+            before_launch()
+            try:
+                dest = snapshot.execute(data["recipe"], path, limit)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                s.stop_clock(rid, time.monotonic() - clock)
+                s.finish(rid, "held", {"reason": "offline snapshot failed: " + type(exc).__name__,
+                                       "seen": seen_hash(spec)})
+                return
+            s.stop_clock(rid, time.monotonic() - clock)
+            reply = {"status": "continue", "checkpoint": (data.get("checkpoint") or "") +
+                     f"\nFrozen analysis {spec['snapshot']} complete. Read the private result at {dest}."}
+        elif data.get("demo"):
             atomic(path / "agent-accepted.json", {"at": time.time(), "kind": "demo"})
             time.sleep(2)
             reply = {"status": "done"}
@@ -191,6 +204,7 @@ def worker(root, rid):
                 instructions=data.get("instructions"),
                 woken=spec.get("woken", False),
                 parallel=spec.get("parallel", False),
+                stage=spec.get("stage"), lane=spec.get("lane"), measurement=spec.get("measurement"),
                 deadline=deadline,
                 allowance=data.get("allowance"),
                 stop_file=str(path / "stop-requested"),
@@ -284,6 +298,8 @@ def finish_reply(s, rid, data, reply):
 
     def fin(status, result):
         if not consultant:
+            if status == "continue" and spec.get("stage") == "snapshot":
+                result["snapshot_receipt"] = spec["snapshot"]
             if reply_checkpoint:
                 result.setdefault("checkpoint", reply_checkpoint)
             result.setdefault("seen", seen_hash(spec))
@@ -441,6 +457,7 @@ class Engine:
         if not 1 <= conf.get("consultant_slots", 1) <= 64:
             raise ValueError("consultant_slots must be between 1 and 64")
         for name, p in conf.get("projects", {}).items():
+            stages.configure(p)
             removed = [k for k in REMOVED_SETTINGS if k in p]
             if removed:
                 raise ValueError(
@@ -603,7 +620,8 @@ class Engine:
                                 "update jobs set not_before=null where project=? and issue=?", (name, n)
                             )
                             self.state.event(None, f"{name}#{n} timed wait ended")
-                        elif hold not in labels and self.has_activity(tracker, issue, current):
+                        elif (hold not in labels and not (p.get("staged_dispatch") and
+                              "halfwild:measurement" in labels) and self.has_activity(tracker, issue, current)):
                             woken = True
                             self.state.db.execute(
                                 "update jobs set not_before=null,turns=0 where project=? and issue=?", (name, n)
@@ -666,48 +684,56 @@ class Engine:
                     ).fetchone()
                     try:
                         overrides = execution.parse(labels)
-                        resume = bool(pin and not pending and not timed and hold not in labels)
-                        if resume and self.label_reroute(name, n, p, labels, json.loads(pin[0])):
-                            pin = None
-                        route = routes.select(
-                            self.conf,
-                            p,
-                            labels,
-                            self.state.db,
-                            exhausted={
-                                x[0]
-                                for x in self.state.db.execute(
-                                    "select route_key from consultation_misses where project=? and issue=? and level=? and attempts>=?",
-                                    (
-                                        name,
-                                        n,
-                                        len(history),
-                                        spec["consultant_attempts"],
-                                    ),
-                                )
-                            }
-                            if pending
-                            else set(),
-                            consultant=ladder[min(spec.get("round", 1), len(ladder)) - 1]
-                            if pending
-                            else None,
-                            pinned=json.loads(pin[0]) if pin and not pending else None,
-                            resume=resume,
-                            usage=self.usage,
-                        )
-                        if handoff := route.pop("handoff", None):
-                            previous, why = handoff
-                            spec["handoff"] = f"{name}#{n} rerouted from {previous} to {route['route']}: {why}"
-                        spec["route_note"] = route.pop("note", "")
-                        spec.update(
-                            agent=route["agent"], model=route["model"], routing=route
-                        )
-                        spec["reasoning"], spec["fast"] = self.tuning(route, labels)
-                        agents.check_settings(route["agent"], spec["reasoning"], spec["fast"])
+                        if p.get("staged_dispatch") and not pending:
+                            stages.classify(self.state.db, name, p, spec, current)
+                        if spec.get("stage") == "snapshot":
+                            # Pure offline computation consumes a turn but no route or session.
+                            spec.update(agent="snapshot", model="offline")
+                            config = {"timeout": 180}
+                        else:
+                            resume = bool(pin and not pending and not timed and hold not in labels)
+                            if resume and self.label_reroute(name, n, p, labels, json.loads(pin[0])):
+                                pin = None
+                            route = routes.select(
+                                self.conf,
+                                p,
+                                labels,
+                                self.state.db,
+                                exhausted={
+                                    x[0]
+                                    for x in self.state.db.execute(
+                                        "select route_key from consultation_misses where project=? and issue=? and level=? and attempts>=?",
+                                        (
+                                            name,
+                                            n,
+                                            len(history),
+                                            spec["consultant_attempts"],
+                                        ),
+                                    )
+                                }
+                                if pending
+                                else set(),
+                                consultant=ladder[min(spec.get("round", 1), len(ladder)) - 1]
+                                if pending
+                                else None,
+                                pinned=json.loads(pin[0]) if pin and not pending else None,
+                                resume=resume,
+                                usage=self.usage,
+                            )
+                            if handoff := route.pop("handoff", None):
+                                previous, why = handoff
+                                spec["handoff"] = f"{name}#{n} rerouted from {previous} to {route['route']}: {why}"
+                            spec["route_note"] = route.pop("note", "")
+                            spec.update(
+                                agent=route["agent"], model=route["model"], routing=route
+                            )
+                            spec["reasoning"], spec["fast"] = self.tuning(route, labels)
+                            agents.check_settings(route["agent"], spec["reasoning"], spec["fast"])
+                            if not pending:
+                                if route.get("reasoning") == "persistent" and spec["reasoning"] != "persistent":
+                                    raise ValueError("persistent profile conflicts with reasoning label")
+                                config = routes.definition(self.conf, route["route"], route.get("legacy", False))[1]
                         if not pending:
-                            if route.get("reasoning") == "persistent" and spec["reasoning"] != "persistent":
-                                raise ValueError("persistent profile conflicts with reasoning label")
-                            config = routes.definition(self.conf, route["route"], route.get("legacy", False))[1]
                             spec["limits"] = execution.resolve(overrides, p, config)
                             runtime = spec["limits"]["runtime"]
                             if runtime is not None and self.state.runtime(name, n) >= runtime:
@@ -895,6 +921,17 @@ class Engine:
         try:
             path.mkdir(parents=True)
             demo = self.conf.get("demo", False)
+            if spec.get("stage") == "snapshot":
+                recipe = p["snapshots"][spec["snapshot"]]
+                if recipe["issue"] != row["issue"] or not p.get("staged_dispatch"):
+                    raise ValueError("snapshot reservation no longer valid")
+                seconds, _ = execution.allocation(spec["limits"], self.state.runtime(row["project"], row["issue"]))
+                if seconds <= 0:
+                    raise ValueError("snapshot runtime exhausted")
+                atomic(path / "assignment.json", dict(spec=spec, recipe=recipe, limit=min(180, seconds),
+                       project_name=row["project"], checkpoint=row["checkpoint"]))
+                self.spawn(rid)
+                return
             if demo:
                 work.mkdir(parents=True, exist_ok=True)
             else:
