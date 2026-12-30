@@ -142,6 +142,10 @@ def table(rows):
         return "No tracked issues."
     columns = [("PROJECT", "project"), ("ISSUE", "issue"), ("PHASE", "phase"),
                ("ROUTE", "route"), ("MODEL", "model"), ("LIMITS", "summary"), ("REASON", "reason")]
+    if any(r.get("stage") for r in rows):
+        columns.insert(3, ("STAGE", "stage"))
+        columns.insert(4, ("LANE", "lane"))
+
     def value(row, key):
         found = row.get(key) or {
             "route": row.get("agent") or row.get("planned_agent"),
@@ -439,7 +443,7 @@ def main():
     a.add_argument("--reason", required=True)
     a.add_argument("--fresh", action="store_true", help="start a new agent conversation")
     a = sub.add_parser(
-        "wait", help="park an idle issue until a time; new issue activity still wakes it early"
+        "wait", help="park an idle issue until a time; measurement labels can suppress early wakes"
     )
     a.add_argument("project")
     a.add_argument("issue", type=int)
@@ -491,6 +495,9 @@ def main():
     s = State(root)
     if args.action in ("status", "explain"):
         q = """select j.project,j.issue,j.phase,j.reason,j.run,j.checkpoint,
+               json_extract(j.spec,'$.stage') as stage, json_extract(j.spec,'$.lane') as lane,
+               json_extract(j.spec,'$.measurement') as measurement,
+               json_extract(j.spec,'$.ready_since') as ready_since,
                j.turns as completed_turns, json_extract(j.spec,'$.limits') as limits_json,
                json_extract(j.spec,'$.reasoning') as reasoning,
                case when j.not_before is not null then strftime('%Y-%m-%dT%H:%M:%SZ', j.not_before, 'unixepoch') end as not_before,

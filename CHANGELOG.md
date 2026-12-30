@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.0
+
+- Opt projects into [staged dispatch](docs/staged-dispatch.md) with lane preferences, aging and alternating integration and parallel work.
+- Keep explicitly marked measurement waits asleep through routine comments. Preserve operator requeue and replies on blocked issues.
+- Allow a pinned, offline Bubblewrap computation during a routine release. Coding agents, migrations and uncertain runs retain exclusive boundaries.
+- Record ready times and reservations in an additive table. No destructive migration or new service.
+
 ## 0.15.0
 
 ### Changed

@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import limits
+from . import limits, stages
 
 
 def dependencies(body):
@@ -120,6 +120,11 @@ class State:
           route_key TEXT,attempts INTEGER,reason TEXT, PRIMARY KEY(project,issue,level,route_key));
         CREATE TABLE IF NOT EXISTS consultations(project TEXT,issue INTEGER,level INTEGER,
           question TEXT,advice TEXT,worker TEXT,ladder TEXT, PRIMARY KEY(project,issue,level));
+        CREATE TABLE IF NOT EXISTS dispatches(
+            run TEXT PRIMARY KEY, project TEXT, issue INTEGER, stage TEXT, lane TEXT,
+            ready REAL, started REAL, receipt TEXT);
+        CREATE INDEX IF NOT EXISTS dispatch_project ON dispatches(project);
+        CREATE INDEX IF NOT EXISTS dispatch_receipt ON dispatches(project,issue,receipt);
         CREATE TABLE IF NOT EXISTS events(at REAL,run TEXT,event TEXT);
         CREATE TABLE IF NOT EXISTS agent_sessions(project TEXT,issue INTEGER,role TEXT,
           route TEXT,session TEXT,PRIMARY KEY(project,issue,role));
@@ -270,14 +275,17 @@ class State:
             # nor a config reload may opt a previous turn into concurrent work.
             running = collections.Counter()
             exclusive = set()
-            for project, state, parallel in self.db.execute(
-                f"""select r.project,r.state,json_extract(j.spec,'$.parallel')
+            active = collections.defaultdict(list)
+            for project, state, rid, raw in self.db.execute(
+                f"""select r.project,r.state,r.id,j.spec
                     from runs r left join jobs j on j.run=r.id
                     and j.project=r.project and j.issue=r.issue
                     where r.role='worker' and r.state in {LIVE}"""
             ):
                 running[project] += 1
-                if state == "uncertain" or not parallel:
+                info = json.loads(raw or "{}")
+                active[project].append({} if state == "uncertain" else dict(info, dispatch_id=rid))
+                if state == "uncertain" or not info.get("parallel"):
                     exclusive.add(project)
             total = sum(running.values())
             advisers = self.db.execute(
@@ -312,6 +320,8 @@ class State:
                             (reason, project, row["issue"]),
                         )
                         return False
+                if spec.get("stage"):
+                    return total < limit and running[project] < caps.get(project, 1)
                 if total >= limit or project in exclusive:
                     return False
                 if running[project] and not spec.get("parallel"):
@@ -323,7 +333,26 @@ class State:
             rows = self.db.execute(
                 "select * from jobs where phase='queued' order by json_extract(spec,'$.priority'),issue,project"
             ).fetchall()
-            rows.sort(key=lambda r: running[r["project"]])  # stable: priority order kept
+            # Replace each opted-in project's list with its best compatible
+            # candidate. Keep the cross-project fairness and admission gates.
+            groups = collections.defaultdict(list)
+            ordinary = []
+            for row in rows:
+                project = row["project"]
+                spec = json.loads(row["spec"])
+                if spec.get("stage"):
+                    # A finished stage must be rediscovered before a new reservation.
+                    if (project, row["issue"]) in allowed and spec.get("ready_since") and free(row):
+                        groups[project].append(row)
+                else:
+                    ordinary.append(row)
+            for project, group in groups.items():
+                candidate = stages.choose(self.db, project, group, active[project],
+                                          caps.get(project, 1), time.time())
+                if candidate is not None:
+                    ordinary.append(candidate)
+            rows = sorted(ordinary, key=lambda r: (running[r["project"]],
+                          json.loads(r["spec"]).get("priority", 3), r["issue"], r["project"]))
             j = next(
                 (r for r in rows if (r["project"], r["issue"]) in allowed and free(r)),
                 None,
@@ -354,6 +383,11 @@ class State:
                 "insert into assignments values(?,?,?)",
                 (rid, json.dumps(spec.get("routing", {})), spec.get("role", "worker")),
             )
+            if spec.get("stage"):
+                self.db.execute("insert into dispatches values(?,?,?,?,?,?,?,null)",
+                                (rid, j["project"], j["issue"], spec["stage"], spec["lane"],
+                                 spec["ready_since"], time.time()))
+                self.db.execute("update jobs set spec=json_remove(spec,'$.ready_since') where run=?", (rid,))
             if spec.get("handoff"):
                 # Change the pin and drop only the old worker conversation in
                 # the reservation transaction, after all admission checks.
@@ -587,6 +621,9 @@ class State:
                         rid,
                     ),
                 )
+                if status == "continue" and result.get("snapshot_receipt"):
+                    self.db.execute("update dispatches set receipt=? where run=? and stage='snapshot'",
+                                    (result["snapshot_receipt"], rid))
                 self.event(rid, status)
             self.db.commit()
         except BaseException:
