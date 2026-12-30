@@ -354,6 +354,16 @@ class State:
                 "insert into assignments values(?,?,?)",
                 (rid, json.dumps(spec.get("routing", {})), spec.get("role", "worker")),
             )
+            if spec.get("handoff"):
+                # Change the pin and drop only the old worker conversation in
+                # the reservation transaction, after all admission checks.
+                route = spec["routing"]
+                self.db.execute(
+                    "update job_routes set route=? where project=? and issue=?",
+                    (json.dumps(route), j["project"], j["issue"]),
+                )
+                self.forget_session(j["project"], j["issue"], "worker")
+                self.event(rid, spec["handoff"])
             self.event(rid, "reserved")
             self.db.commit()
             return rid

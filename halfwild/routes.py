@@ -6,6 +6,10 @@ import math
 import time
 
 
+USAGE_LIMIT = "provider usage limit"
+RESUME_WAIT_SECONDS = 30 * 60
+
+
 class Unavailable(ValueError):
     pass
 
@@ -101,11 +105,13 @@ def definition(conf, alias, legacy=False):
     ), config
 
 
-def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted=(), usage=None):
+def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted=(), usage=None,
+           resume=False, subscription_only=False):
     """Choose the route for an issue's next turn: its selected profile, or the first
     permitted fallback that is not held. With a ``usage`` monitor, a route whose
     login has less allowance left than the profile's ``min_remaining_percent`` is
-    skipped like a held one (never for a pinned conversation; see ``usage.py``)."""
+    skipped like a held one. Only idle workers eligible to resume may plan a
+    switch away from a pinned conversation."""
     profiles = conf.get("profiles", {})
     enabled = project.get("enabled_profiles", [])
     selections = [v for v in labels if v.startswith(("profile:", "agent:"))]
@@ -171,6 +177,9 @@ def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted
         except (KeyError, Unavailable) as exc:
             reasons.append(f"{name}: unavailable configuration ({exc})")
             continue
+        if subscription_only and route["method"] != "subscription":
+            reasons.append(f"{name}: subscription required")
+            continue
         if route["key"] in exhausted:
             reasons.append(f"{name}: consultation attempts exhausted at this level")
             continue
@@ -185,10 +194,30 @@ def select(conf, project, labels, db, *, consultant=None, pinned=None, exhausted
             raise Unavailable(
                 "accepted worker route changed; restore its original configuration"
             )
+        now = time.time()
         held = db.execute(
             "select reason,until from route_holds where key in (?,?) and (until is null or until>?) order by until limit 1",
-            (route["key"], route["auth_key"], time.time()),
+            (route["key"], route["auth_key"], now),
         ).fetchone()
+        if pinned and resume and not strict and route["method"] == "subscription":
+            # Reuse the ordinary hold lookup. A confirmed limit takes precedence
+            # over early fallback, including when the reset is close.
+            reason = None
+            if held:
+                if held[0] == USAGE_LIMIT and held[1] is not None and held[1] > now + RESUME_WAIT_SECONDS:
+                    reason = USAGE_LIMIT
+            elif usage is not None:
+                reason = usage.low(conf, name, route, runtime, long_only=True)
+            if reason:
+                try:
+                    # One ordinary, unpinned selection using the issue's original
+                    # preferences. This also skips siblings on a held login.
+                    wanted = select(conf, project, labels, db, usage=usage, subscription_only=True)
+                except Unavailable:
+                    pass  # keep the conversation and the original hold, if any
+                else:
+                    if wanted["key"] != route["key"]:
+                        return dict(wanted, handoff=(name, reason))
         if not held:
             low = None
             if usage is not None and (not pinned or strict) and not legacy:

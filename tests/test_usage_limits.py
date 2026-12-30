@@ -186,7 +186,8 @@ class Scheduling(unittest.TestCase):
         tracker = Mock()
         tracker.closed.return_value = False
         tracker.activity.return_value = False
-        tracker.issues.side_effect = lambda: iter([dict(number=1, title="t", body="b", labels=[], updated_at=1.0)])
+        self.labels = []
+        tracker.issues.side_effect = lambda: iter([dict(number=1, title="t", body="b", labels=self.labels, updated_at=1.0)])
         p = patch("halfwild.engine.Tracker", return_value=tracker)
         p.start()
         self.addCleanup(p.stop)
@@ -208,16 +209,114 @@ class Scheduling(unittest.TestCase):
         self.assertEqual((job["phase"], job["turns"]), ("waiting", 0))
         self.assertEqual(self.model(self.reserve()), "sonnet")
 
-    def test_issue_on_its_route_waits_for_the_reset_and_keeps_its_turns(self):
+    def pin(self):
+        rid = self.reserve()
+        self.e.state.finish(rid, "continue", {"checkpoint": "resume here"})
+        self.e.state.save_session("p", 1, "worker", "old", "conversation")
+        self.e.state.save_session("p", 1, "consultant:1", "other", "advice")
+        return self.db.execute("select json_extract(route,'$.auth_key') from job_routes").fetchone()[0]
+
+    def hold(self, key, seconds=7200, reason="provider usage limit"):
+        self.db.execute("insert or replace into route_holds values(?,?,?)",
+                        (key, reason, time.time() + seconds if seconds else None))
+
+    def test_long_login_hold_switches_once_on_admission_and_skips_shared_login(self):
+        self.conf["profiles"]["opus"]["fallbacks"] = ["sonnet", "sol"]
+        self.conf["profiles"]["sonnet"]["auth"] = "max"
+        self.conf["profiles"]["sol"] = dict(adapter="codex", model="sol", auth="max-2")
+        self.conf["projects"]["p"]["enabled_profiles"].append("sol")
+        self.conf["agents"]["codex"] = {}
+        self.labels.extend(["profile:opus", "halfwild:turns:5", "halfwild:runtime:1h"])
+        self.pin()
+        rid = self.reserve()
+        self.e.state.claim(rid, 1, "test")
+        self.e.state.start_clock(rid, 300)
+        self.e.state.stop_clock(rid, 42)
+        self.reject(rid, time.time() + 7200)
+        self.assertIsNone(self.e.state.reserve(0, self.e.discover()))
+        self.assertEqual(self.e.state.session("p", 1, "worker", "old"), "conversation")
+        rid = self.reserve()
+        self.assertEqual(self.model(rid), "sol")
+        self.assertIsNone(self.e.state.session("p", 1, "worker", "old"))
+        self.assertEqual(self.e.state.session("p", 1, "consultant:1", "other"), "advice")
+        self.assertEqual(tuple(self.db.execute("select checkpoint,turns from jobs").fetchone()), ("resume here", 1))
+        self.assertEqual(self.e.state.runtime("p", 1), 42)
+        self.assertEqual(self.e.state.worker_turns("p", 1), 0)
+        self.e.state.finish(rid, "continue", {"checkpoint": "next"})
+        self.db.execute("delete from route_holds")
+        self.assertEqual(self.model(self.reserve()), "sol")
+        self.assertEqual(self.db.execute("select count(*) from events where event like "
+                                         "'p#1 rerouted from opus to sol:%'").fetchone()[0], 1)
+
+    def test_long_hold_from_another_issue_respects_wait_and_opt_out(self):
+        self.hold(self.pin())
+        self.db.execute("update jobs set phase='waiting',not_before=?", (time.time() + 100,))
+        self.assertIsNone(self.reserve())
+        self.assertIn("timed wait until", self.db.execute("select reason from jobs").fetchone()[0])
+        self.db.execute("update jobs set not_before=null")
+        self.labels.append("halfwild:blocked")
+        self.assertIsNone(self.reserve())
+        self.labels[:] = ["halfwild:fallback:off"]
+        self.assertIsNone(self.reserve())
+        self.labels.clear()
+        self.assertEqual(self.model(self.reserve()), "sonnet")
+
+    def test_fallback_held_after_discovery_does_not_cost_a_session(self):
+        self.hold(self.pin())
+        allowed = self.e.discover()
+        self.assertEqual(allowed, {("p", 1)})
+        key = self.db.execute("select json_extract(spec,'$.routing.auth_key') from jobs").fetchone()[0]
+        self.hold(key)
+        self.assertIsNone(self.e.state.reserve(1, allowed))
+        self.assertIsNone(self.reserve())
+        self.assertEqual(self.e.state.session("p", 1, "worker", "old"), "conversation")
+        self.assertEqual(self.db.execute("select json_extract(route,'$.route') from job_routes").fetchone()[0], "opus")
+
+    def test_running_worker_is_never_moved_and_an_uncertain_one_is_not_replayed(self):
+        key = self.pin()
+        rid = self.reserve()
+        self.hold(key)
+        self.assertIsNone(self.reserve())
+        self.e.state.finish(rid, "uncertain", {"reason": "delivery unknown"})
+        self.assertIsNone(self.reserve())
+        self.assertEqual(self.e.state.session("p", 1, "worker", "old"), "conversation")
+
+    def test_no_usable_subscription_preserves_session_and_pin(self):
+        self.hold(self.pin())
+        self.conf["projects"]["p"]["allow_api_fallback"] = True
+        self.conf["auth_profiles"]["max-2"]["method"] = "api"
+        self.assertIsNone(self.reserve())
+        self.conf["auth_profiles"]["max-2"]["method"] = "subscription"
+        self.conf["profiles"]["sonnet"]["auth"] = "max"
+        self.assertIsNone(self.reserve())
+        self.assertEqual(self.e.state.session("p", 1, "worker", "old"), "conversation")
+        self.db.execute("delete from route_holds")
+        self.assertEqual(self.model(self.reserve()), "opus")
+
+    def test_only_confirmed_long_quota_holds_move_pinned_work(self):
+        key = self.pin()
+        self.hold(key, reason="model unavailable")
+        self.assertIsNone(self.reserve())
+        self.hold(key, seconds=None)
+        self.assertIsNone(self.reserve())
+        self.hold(key, seconds=300)
+        self.assertIsNone(self.reserve())
+        self.assertEqual(self.e.state.session("p", 1, "worker", "old"), "conversation")
+        self.db.execute("delete from route_holds")
+        route_key = self.db.execute("select json_extract(route,'$.key') from job_routes").fetchone()[0]
+        self.hold(route_key)
+        self.assertEqual(self.model(self.reserve()), "sonnet")
+
+    def test_short_hold_waits_for_the_reset_and_keeps_its_turns(self):
         rid = self.reserve()
         spec = json.loads(self.db.execute("select spec from jobs").fetchone()["spec"])
         for _ in range(3):
             finish_reply(self.e.state, rid, {"spec": spec, "project": {"max_turns": 10}},
                          {"status": "continue", "checkpoint": "more"})
             rid = self.reserve()
-        self.reject(rid, time.time() + 3600)
+        self.reject(rid, time.time() + 1800)
         self.assertEqual(self.db.execute("select turns from jobs").fetchone()[0], 3)
-        self.assertIsNone(self.reserve())  # pinned to opus: no fallback mid-conversation
+        self.assertIsNone(self.reserve())
         self.db.execute("update route_holds set until=?", (time.time() - 1,))
         rid = self.reserve()
         self.assertEqual(self.model(rid), "opus")

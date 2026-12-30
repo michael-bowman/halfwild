@@ -18,7 +18,7 @@ from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
 
-from .routes import Rejected
+from .routes import USAGE_LIMIT, Rejected
 
 
 class NotStarted(RuntimeError):
@@ -469,7 +469,7 @@ def route_error(lines):
     ):
         resets_at = gemini_reset(message)
         raise Rejected(
-            "provider usage limit",
+            USAGE_LIMIT,
             max(1, resets_at - time.time()) if resets_at else 300,
             account_limit=True,
         )
@@ -519,7 +519,7 @@ def route_error(lines):
         else:
             delay = max(1, int(reset[1])) if reset else 300
         raise Rejected(
-            "provider usage limit",
+            USAGE_LIMIT,
             delay,
             account_limit=bool(claude_limit) or "usage_limit" in message or "usage limit" in message,
         )

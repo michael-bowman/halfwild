@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.0
+
+### Changed
+- Resume idle work on another permitted subscription if a confirmed usage limit has more than 30 minutes left. Keep the workspace, checkpoint, turns and runtime accounting. Short waits preserve the conversation.
+- Commit automatic handoffs when a slot is reserved. Show a scheduled wait ahead of a provider hold. Existing configuration and schema 8 still work.
+
 ## 0.14.0
 
 ### Added

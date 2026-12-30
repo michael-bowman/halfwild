@@ -56,9 +56,24 @@ When work has to wait for real time to pass, the agent reports `halfwild report 
 
 ## Routing and consultation
 
-`profile:NAME` selects one enabled route for a project. The project default precedes the dispatcher default. An existing `agent:NAME` label uses the legacy agent setting on a legacy project; on a project with named profiles it requires exactly one enabled route using that adapter. Conflicting labels and unauthorized routes appear in `explain`. The worker's accepted route stays pinned across turns and waits. Keep an accepted route's model and login available when editing configuration.
+`profile:NAME` selects one enabled route for a project. The project default precedes the dispatcher default. An existing `agent:NAME` label uses the legacy agent setting on a legacy project; on a project with named profiles it requires exactly one enabled route using that adapter. Conflicting labels and unauthorized routes appear in `explain`. The worker normally resumes its accepted route across turns and waits. Keep an accepted route's model and login available when editing configuration.
 
-A definitive model rejection disables that exact configured route. Account-level usage rejections place a hold on the selected login until the reset the CLI reports: Claude Code's structured `usage_limit_reached` error with `resetsAt`, a `resets_at` time, or a reset clock time stated in UTC; without one HalfWild retries after five minutes. A turn refused this way ends `rejected` and does not count toward `max_turns`. An explicitly configured ordered fallback can then run for issues that have not started; an issue whose accepted route is held waits for the reset (shown as `waiting for route: ... until TIME` in `explain`) and then resumes its conversation. An API-authenticated fallback additionally requires `allow_api_fallback = true` on the project. A profile with `min_remaining_percent` steps aside earlier, while its login's measured allowance is under the threshold ([early fallback](../README.md#early-fallback)); unknown or stale readings never hold a route back, and `halfwild usage` shows the readings and the resulting routes. After correcting a login or route, stop the controller, run `halfwild release-route NAME --reason "what changed"`, then restart. Changing the exact model also changes the route's identity.
+A definitive model rejection disables that exact configured route. Account-level usage rejections place a hold on the selected login until the reset the CLI reports: Claude Code's structured `usage_limit_reached` error with `resetsAt`, a `resets_at` time, or a reset clock time stated in UTC; without one HalfWild retries after five minutes. A turn refused this way ends `rejected` and does not count toward `max_turns`. New work tries the configured fallbacks. An API-authenticated fallback for new work requires `allow_api_fallback = true` on the project.
+
+An idle subscription worker can [change subscriptions](../README.md#when-a-subscription-runs-out)
+when its provider usage hold has more than 30 minutes left. The normal dispatch
+pass checks existing holds for the model and login. Short waits, other rejection
+types and `halfwild:fallback:off` preserve the existing assignment. No usage
+source or extra polling is required.
+
+The slot reservation transaction records the new route, clears only the
+previous worker session and logs the handoff. Until then the previous session
+remains available. The new worker gets the same workspace, scratch directory,
+last saved checkpoint and consultation history. Its conversation starts fresh.
+Verify any unfinished operation before retrying. Look for the old and new
+profiles in the run event or service log. No migration is needed.
+
+A profile with `min_remaining_percent` steps aside earlier, while its login's measured allowance is under the threshold ([early fallback](../README.md#early-fallback)); unknown or stale readings never hold a route back, and `halfwild usage` shows the readings and the resulting routes. After correcting a login or route, stop the controller, run `halfwild release-route NAME --reason "what changed"`, then restart. Changing the exact model also changes the route's identity.
 
 A project can configure `consultants = ["first", "second"]`. A worker may follow up with the same consultant (`--follow-up`), up to `consultation_exchanges` (default 3) per consultation and `max_consultations` (default 3) per issue; later consultations use the next rung, staying on the last. Every listed route and its permitted fallback must be in `enabled_profiles`. An issue may select a starting rung with `consultant:NAME`. A worker submits a question, what it tried and what it observed. The dispatcher stores the evidence and advice with the issue and returns them on the worker's next turn. Every useful answer advances the ladder; an exhausted ladder holds the issue. An unusable consultant answer moves to the next enabled fallback for that level, and `consultant_attempts_per_route` (default 2) bounds provider refusals. The separate `consultant_slots` setting defaults to one. A consulting issue releases its worker slot.
 
